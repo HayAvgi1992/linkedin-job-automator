@@ -2,7 +2,7 @@ import express, { Request, Response } from 'express';
 
 import { UserProfile } from '../models/UserProfile';
 import { QuestionAnswer } from '../models/QuestionAnswer';
-import { hashQuestion } from '../utils/questionNormalizer';
+import { hashQuestion, normalizeQuestionType } from '../utils/questionNormalizer';
 import { generateAIAnswer } from '../services/aiAnswerService';
 
 const router = express.Router();
@@ -169,6 +169,8 @@ router.post('/questions/lookup', async (req: Request, res: Response) => {
     });
 
     if (existing) {
+      existing.questionType = normalizeQuestionType(existing.questionType);
+
       // For select fields, validate stored answer matches an option
       if (hasOptions) {
         const matchedOption = options!.find((opt: string) =>
@@ -218,7 +220,7 @@ router.post('/questions/lookup', async (req: Request, res: Response) => {
 
     const aiResult = await generateAIAnswer(
       questionText,
-      questionType || 'text',
+      normalizeQuestionType(questionType),
       profile?.resume ? {
         rawText: profile.resume.rawText,
         skills: profile.resume.skills,
@@ -276,7 +278,7 @@ router.post('/questions', async (req: Request, res: Response) => {
       {
         $set: {
           questionText,
-          questionType: questionType || 'text',
+          questionType: normalizeQuestionType(questionType),
           answer,
           answerSource: answerSource || 'user',
           lastUsedAt: new Date(),
@@ -338,6 +340,7 @@ router.post('/questions/bulk-lookup', async (req: Request, res: Response) => {
           confidence: 1.0,
         };
         // Update usage
+        existing.questionType = normalizeQuestionType(existing.questionType);
         existing.timesUsed += 1;
         existing.lastUsedAt = new Date();
         await existing.save();
@@ -345,7 +348,7 @@ router.post('/questions/bulk-lookup', async (req: Request, res: Response) => {
         // Generate AI answer
         const aiResult = await generateAIAnswer(
           q.text,
-          q.type || 'text',
+          normalizeQuestionType(q.type),
           profile?.resume ? {
             rawText: profile.resume.rawText,
             skills: profile.resume.skills,

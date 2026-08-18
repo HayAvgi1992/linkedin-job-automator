@@ -4,12 +4,25 @@
  * Syncs state to chrome.storage so popup can read progress on (re)open.
  */
 
-import type { BulkApplySettings } from '../types';
+import type { BulkApplySettings, JobStatus } from '../types';
+import { APPLY_OUTCOME, APPLY_REASON, PAGE_STATE, isInternalApplySignal, type PageState } from '../constants/apply';
 import { BULK_APPLY_SETTINGS_KEY, DEFAULT_BULK_APPLY_SETTINGS } from '../constants/bulkApply';
+import { JOB_STATUS, isSearchExcluded } from '../constants/jobStatus';
 
 console.log('Job Search Extension - Background Service Worker Started');
 
 const API_BASE = 'http://localhost:3001';
+
+/** Append a timestamped event to bulkApplyTrace in chrome.storage for debugging. */
+async function traceBulkApply(event: string, detail: Record<string, unknown> = {}): Promise<void> {
+  const entry = { ts: Date.now(), event, ...detail };
+  console.log(`[bulk-trace] ${event}`, detail);
+  try {
+    const { bulkApplyTrace = [] } = await chrome.storage.local.get('bulkApplyTrace');
+    const trace = [...(bulkApplyTrace as typeof entry[]), entry].slice(-100);
+    await chrome.storage.local.set({ bulkApplyTrace: trace });
+  } catch {}
+}
 
 // Delay between bulk apply jobs — avoids LinkedIn "applying too fast"
 // rate-limiting. The range is user-configurable from the popup (stored in
@@ -92,6 +105,7 @@ function sendApplyAndWaitForComplete(
         if (!resolved) {
           resolved = true;
           cleanup();
+          traceBulkApply('easyApply_complete', { tabId, result: request.result });
           resolve(request.result || { success: false, error: 'No result from content script' });
         }
       }
@@ -107,7 +121,8 @@ function sendApplyAndWaitForComplete(
       if (info.url?.includes('/apply')) {
         wasOnApplyPage = true;
       } else if (wasOnApplyPage && info.url && !info.url.includes('/apply')) {
-        console.log(`✅ Background: Tab ${tabId} navigated away from /apply/ → treating as successful submit`);
+        console.log(`✅ Background: Tab ${tabId} navigated away from /apply/ → ${info.url} (treating as successful submit)`);
+        traceBulkApply('apply_navigated_away_success', { tabId, url: info.url });
         if (!resolved) {
           resolved = true;
           cleanup();
@@ -132,37 +147,217 @@ function sendApplyAndWaitForComplete(
 // CONTENT SCRIPT RE-INJECTION (Bug 8)
 // ============================================
 
-async function ensureContentScript(tabId: number): Promise<boolean> {
-  // Try ping first
-  const pong = await sendTabMessage(tabId, { action: 'ping' });
-  if (pong?.pong) return true;
-
-  // Content script not responding — try re-injecting
-  console.log(`🔧 Background: Re-injecting content script into tab ${tabId}`);
+function isLinkedInUrl(url: string | undefined): boolean {
+  if (!url) return false;
   try {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      files: ['src/content/index.ts'],
-    });
-    // Wait for it to initialize
-    await new Promise(r => setTimeout(r, 1000));
-    const retryPong = await sendTabMessage(tabId, { action: 'ping' });
-    return !!retryPong?.pong;
-  } catch (err) {
-    console.error('❌ Background: Content script re-injection failed:', err);
+    const { hostname, protocol } = new URL(url);
+    if (protocol !== 'https:' && protocol !== 'http:') return false;
+    return hostname === 'linkedin.com' || hostname.endsWith('.linkedin.com');
+  } catch {
     return false;
   }
+}
+
+async function pingContentScript(tabId: number, attempts = 8): Promise<boolean> {
+  for (let i = 0; i < attempts; i++) {
+    const pong = await sendTabMessage(tabId, { action: 'ping' });
+    if (pong?.pong) return true;
+    await new Promise(r => setTimeout(r, 200));
+  }
+  return false;
+}
+
+function waitForTabComplete(tabId: number, timeoutMs = 15000): Promise<void> {
+  return new Promise((resolve) => {
+    chrome.tabs.get(tabId).then((tab) => {
+      if (tab.status === 'complete') {
+        resolve();
+        return;
+      }
+      const timeout = setTimeout(() => {
+        chrome.tabs.onUpdated.removeListener(listener);
+        resolve();
+      }, timeoutMs);
+      function listener(id: number, info: { status?: string }) {
+        if (id === tabId && info.status === 'complete') {
+          clearTimeout(timeout);
+          chrome.tabs.onUpdated.removeListener(listener);
+          resolve();
+        }
+      }
+      chrome.tabs.onUpdated.addListener(listener);
+    }).catch(() => resolve());
+  });
+}
+
+/**
+ * After an extension reload the old content-script world is dead until the
+ * LinkedIn tab is refreshed. Re-inject the declared content_scripts files
+ * (CRXJS loader IIFE). Never use executeScript({ func: () => import(url) }) —
+ * Chrome reports that as a missing host permission.
+ */
+async function ensureContentScript(
+  tabId: number,
+  options: { allowReload?: boolean } = {},
+): Promise<boolean> {
+  if (await pingContentScript(tabId, 1)) return true;
+
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    return false;
+  }
+
+  if (!isLinkedInUrl(tab.url)) {
+    console.error('❌ Background: Refusing inject into non-LinkedIn tab:', tab.url);
+    return false;
+  }
+
+  const manifestScripts = chrome.runtime.getManifest().content_scripts?.[0]?.js;
+  const scriptFiles = manifestScripts?.length ? manifestScripts : ['src/content/index.ts'];
+
+  console.log(`🔧 Background: Re-injecting content script into tab ${tabId}`, tab.url);
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: false },
+      files: scriptFiles,
+    });
+    // Loader IIFE import()s the real module asynchronously.
+    if (await pingContentScript(tabId, 15)) return true;
+  } catch (err) {
+    console.warn('⚠️ Background: files inject failed:', err, 'tab url:', tab.url);
+  }
+
+  if (!options.allowReload) return false;
+
+  try {
+    console.log(`🔄 Background: Reloading LinkedIn tab ${tabId} so declared content scripts inject`);
+    await chrome.tabs.reload(tabId);
+    await waitForTabComplete(tabId);
+    return pingContentScript(tabId, 20);
+  } catch (err) {
+    console.error('❌ Background: Tab reload failed:', err);
+    return false;
+  }
+}
+
+async function getLinkedInTabId(preferred?: number): Promise<number | undefined> {
+  if (preferred) {
+    try {
+      const tab = await chrome.tabs.get(preferred);
+      if (tab.id && isLinkedInUrl(tab.url)) return tab.id;
+    } catch {}
+  }
+
+  const queries: chrome.tabs.QueryInfo[] = [
+    { active: true, url: '*://www.linkedin.com/*' },
+    { active: true, url: '*://*.linkedin.com/*' },
+    { active: true, url: '*://linkedin.com/*' },
+    { url: '*://www.linkedin.com/*' },
+    { url: '*://*.linkedin.com/*' },
+  ];
+  for (const query of queries) {
+    const [tab] = await chrome.tabs.query(query);
+    if (tab?.id && isLinkedInUrl(tab.url)) return tab.id;
+  }
+  return undefined;
+}
+
+async function sendToLinkedInTab(
+  message: unknown,
+  preferredTabId?: number,
+  options: { allowReload?: boolean } = {},
+): Promise<any> {
+  const tabId = await getLinkedInTabId(preferredTabId);
+  if (!tabId) return { success: false, error: 'Please open a LinkedIn page first' };
+  if (!(await ensureContentScript(tabId, options))) {
+    return { success: false, error: 'Could not connect to LinkedIn. Refresh the LinkedIn tab and try again.' };
+  }
+  return sendTabMessage(tabId, message);
+}
+
+function linkedInTabIdFromSender(
+  sender: chrome.runtime.MessageSender,
+  requestTabId?: number,
+): number | undefined {
+  if (sender.tab?.id && isLinkedInUrl(sender.tab.url)) return sender.tab.id;
+  return requestTabId;
 }
 
 // ============================================
 // WAIT FOR TAB READY + JOB PAGE RENDERED (Bug 4/5)
 // ============================================
 
-type PageState = 'easy_apply' | 'already_applied' | 'external_apply' | 'no_longer_accepting' | 'loading';
-
 interface TabReadyResult {
   ready: boolean;
   pageState: PageState;
+}
+
+interface TerminalSkip {
+  status: JobStatus;
+  reason: string;
+}
+
+function terminalFromPageState(pageState: PageState): TerminalSkip | null {
+  switch (pageState) {
+    case PAGE_STATE.alreadyApplied:
+      return { status: JOB_STATUS.applied, reason: APPLY_REASON.alreadyApplied };
+    case PAGE_STATE.noLongerAccepting:
+      return { status: JOB_STATUS.closed, reason: APPLY_REASON.noLongerAccepting };
+    case PAGE_STATE.externalApply:
+      return { status: JOB_STATUS.skipped, reason: APPLY_REASON.notEasyApply };
+    default:
+      return null;
+  }
+}
+
+function terminalFromApplyError(error?: string): TerminalSkip | null {
+  if (!error) return null;
+  if (error === APPLY_OUTCOME.alreadyApplied || error === APPLY_REASON.alreadyApplied) {
+    return { status: JOB_STATUS.applied, reason: APPLY_REASON.alreadyApplied };
+  }
+  if (error === APPLY_OUTCOME.noLongerAccepting || error === APPLY_REASON.noLongerAccepting) {
+    return { status: JOB_STATUS.closed, reason: APPLY_REASON.noLongerAccepting };
+  }
+  if (error === APPLY_OUTCOME.notEasyApply || error === APPLY_REASON.notEasyApply) {
+    return { status: JOB_STATUS.skipped, reason: APPLY_REASON.notEasyApply };
+  }
+  return null;
+}
+
+function publicApplyError(error?: string): string {
+  if (!error || isInternalApplySignal(error)) return 'Apply page did not load';
+  return error;
+}
+
+async function persistJobStatus(jobId: string, status: JobStatus): Promise<void> {
+  const result = await chrome.storage.local.get(['jobStatuses', 'jobs']);
+  const jobStatuses = { ...((result.jobStatuses as Record<string, JobStatus>) || {}) };
+  jobStatuses[jobId] = status;
+  const payload: Record<string, unknown> = { jobStatuses };
+  if (isSearchExcluded(status)) {
+    payload.jobs = ((result.jobs as Array<{ linkedinJobId: string }>) || [])
+      .filter(j => j.linkedinJobId !== jobId);
+  }
+  await chrome.storage.local.set(payload);
+}
+
+async function recordBulkSkip(
+  state: BulkApplyStorageState,
+  index: number,
+  jobId: string,
+  skip: TerminalSkip,
+  duration: number,
+  tabId?: number,
+): Promise<void> {
+  await persistJobStatus(jobId, skip.status);
+  state.results[index] = { ...state.results[index], status: 'skipped', error: skip.reason, duration };
+  await chrome.storage.local.set({ bulkApplyState: state });
+  if (tabId) {
+    await traceBulkApply('tab_close', { reason: skip.status, error: skip.reason, jobId, tabId });
+    try { await chrome.tabs.remove(tabId); } catch {}
+  }
 }
 
 /** Wait for tab to load AND job page to fully render (not just status=complete) */
@@ -175,7 +370,7 @@ function waitForJobPageReady(tabId: number, maxWait = 30000): Promise<TabReadyRe
       if (!resolved) {
         resolved = true;
         console.log(`⏰ Background: Tab ${tabId} page ready timeout after ${maxWait}ms`);
-        resolve({ ready: false, pageState: 'loading' });
+        resolve({ ready: false, pageState: PAGE_STATE.loading });
       }
     }, maxWait);
 
@@ -225,37 +420,51 @@ function waitForJobPageReady(tabId: number, maxWait = 30000): Promise<TabReadyRe
   });
 }
 
-/** Simple content-script-ready check (for SDUI pages / non-job pages) */
-function waitForContentScriptReady(tabId: number, maxWait = 15000): Promise<boolean> {
-  return new Promise((resolve) => {
-    let resolved = false;
-    const timeout = setTimeout(() => {
-      if (!resolved) { resolved = true; resolve(false); }
-    }, maxWait);
+async function followSduiNavigation(
+  tabId: number,
+  visitorId: string,
+  applyUrl: string,
+): Promise<{ response?: any; skip?: TerminalSkip; error?: string }> {
+  await chrome.tabs.update(tabId, { url: applyUrl });
+  const applyReady = await waitForJobPageReady(tabId, 25000);
+  const skip = terminalFromPageState(applyReady.pageState);
+  if (skip) return { skip };
+  if (!applyReady.ready || applyReady.pageState !== PAGE_STATE.easyApply) {
+    const recheck = await waitForJobPageReady(tabId, 8000);
+    const retrySkip = terminalFromPageState(recheck.pageState);
+    if (retrySkip) return { skip: retrySkip };
+    return { error: 'Apply page did not load' };
+  }
+  return { response: await sendApplyAndWaitForComplete(tabId, visitorId) };
+}
 
-    const check = async () => {
-      if (resolved) return;
-      const ok = await ensureContentScript(tabId);
-      if (ok && !resolved) {
-        resolved = true;
-        clearTimeout(timeout);
-        resolve(true);
-      } else if (!resolved) {
-        setTimeout(check, 500);
-      }
-    };
+async function resolveApplyAttempt(
+  tabId: number,
+  visitorId: string,
+  response: any,
+): Promise<{ response?: any; skip?: TerminalSkip; error?: string }> {
+  const fromError = terminalFromApplyError(response?.error);
+  if (fromError) return { skip: fromError };
 
-    chrome.tabs.onUpdated.addListener(function listener(updatedId, info) {
-      if (updatedId === tabId && info.status === 'complete') {
-        chrome.tabs.onUpdated.removeListener(listener);
-        setTimeout(check, 500);
-      }
-    });
+  if (isInternalApplySignal(response?.error) && response?.navigatingTo) {
+    const followed = await followSduiNavigation(tabId, visitorId, response.navigatingTo);
+    if (followed.skip) return followed;
+    const after = terminalFromApplyError(followed.response?.error);
+    if (after) return { skip: after };
+    if (followed.error || isInternalApplySignal(followed.response?.error)) {
+      const recheck = await waitForJobPageReady(tabId, 8000);
+      const retrySkip = terminalFromPageState(recheck.pageState);
+      if (retrySkip) return { skip: retrySkip };
+      return { error: publicApplyError(followed.error || followed.response?.error) };
+    }
+    return { response: followed.response };
+  }
 
-    chrome.tabs.get(tabId, (tab) => {
-      if (tab?.status === 'complete') setTimeout(check, 500);
-    });
-  });
+  if (isInternalApplySignal(response?.error)) {
+    return { error: publicApplyError(response.error) };
+  }
+
+  return { response };
 }
 
 // ============================================
@@ -298,36 +507,24 @@ async function handleApplyToJob(
       return { success: false, error: 'Page took too long to load' };
     }
 
-    // Bug 7: Handle non-EA and already-applied pages
-    if (pageReady.pageState === 'already_applied') {
-      return { success: false, skipped: true, skipReason: 'Already applied to this job' };
-    }
-    if (pageReady.pageState === 'external_apply') {
-      return { success: false, skipped: true, skipReason: 'Not Easy Apply (external application)' };
-    }
-    if (pageReady.pageState === 'no_longer_accepting') {
-      return { success: false, error: 'No longer accepting applications' };
+    const pageSkip = terminalFromPageState(pageReady.pageState);
+    if (pageSkip) {
+      await persistJobStatus(jobId, pageSkip.status);
+      return { success: false, skipped: true, skipReason: pageSkip.reason };
     }
 
     let response = await sendApplyAndWaitForComplete(tabId, visitorId);
     console.log(`🔍 Background: [${jobId}] Initial easyApply_start response:`, JSON.stringify(response));
 
-    // Handle SDUI flow — content script detected the apply form is on a different page
-    if (response?.error === 'NAVIGATION_TO_APPLY_PAGE' && response?.navigatingTo) {
-      console.log(`📋 Background: [${jobId}] SDUI flow, navigating to`, response.navigatingTo);
-      await chrome.tabs.update(tabId, { url: response.navigatingTo });
-      console.log(`🔍 Background: [${jobId}] Waiting 3s for SDUI page load...`);
-      await new Promise(r => setTimeout(r, 3000));
-
-      const applyReady = await waitForContentScriptReady(tabId);
-      console.log(`🔍 Background: [${jobId}] SDUI content script ready: ${applyReady}`);
-      if (!applyReady) {
-        return { success: false, error: 'Apply page took too long to load' };
-      }
-
-      response = await sendApplyAndWaitForComplete(tabId, visitorId);
-      console.log(`🔍 Background: [${jobId}] SDUI easyApply_start response:`, JSON.stringify(response));
+    const resolved = await resolveApplyAttempt(tabId, visitorId, response);
+    if (resolved.skip) {
+      await persistJobStatus(jobId, resolved.skip.status);
+      return { success: false, skipped: true, skipReason: resolved.skip.reason };
     }
+    if (resolved.error) {
+      return { success: false, error: resolved.error };
+    }
+    response = resolved.response;
 
     // Handle needsInput — keep tab open (for single-job flow, modal shows on page via Bug 3)
     if (response?.needsInput) {
@@ -337,12 +534,8 @@ async function handleApplyToJob(
       return { ...response, tabId: keepTabId };
     }
 
-    // Update chrome.storage with applied status
     if (response?.success) {
-      const result = await chrome.storage.local.get('jobStatuses');
-      const jobStatuses = (result.jobStatuses as Record<string, string>) || {};
-      jobStatuses[jobId] = 'applied';
-      await chrome.storage.local.set({ jobStatuses });
+      await persistJobStatus(jobId, JOB_STATUS.applied);
       console.log(`✅ Background: [${jobId}] Marked as applied in storage`);
     } else {
       console.log(`❌ Background: [${jobId}] Apply failed. success=${response?.success}, error=${response?.error}`);
@@ -381,29 +574,22 @@ async function handleApplyOnCurrentTab(
     const jobId = tab.url ? extractJobIdFromUrl(tab.url) : null;
 
     let response = await sendApplyAndWaitForComplete(tab.id, visitorId);
-
-    // Handle SDUI flow
-    if (response?.error === 'NAVIGATION_TO_APPLY_PAGE' && response?.navigatingTo) {
-      console.log('📋 Background: SDUI on current tab, navigating to', response.navigatingTo);
-      await chrome.tabs.update(tab.id, { url: response.navigatingTo });
-      await new Promise(r => setTimeout(r, 3000));
-
-      const applyReady = await waitForContentScriptReady(tab.id);
-      if (!applyReady) return { success: false, error: 'Apply page took too long to load' };
-
-      response = await sendApplyAndWaitForComplete(tab.id, visitorId);
+    const resolved = await resolveApplyAttempt(tab.id, visitorId, response);
+    if (resolved.skip) {
+      if (jobId) await persistJobStatus(jobId, resolved.skip.status);
+      return { success: false, skipped: true, skipReason: resolved.skip.reason, jobId };
     }
+    if (resolved.error) {
+      return { success: false, error: resolved.error, jobId };
+    }
+    response = resolved.response;
 
     if (response?.needsInput) {
       return { ...response, tabId: tab.id, jobId };
     }
 
-    // Bug 2 fix: Persist applied status to chrome.storage
     if (response?.success && jobId) {
-      const result = await chrome.storage.local.get('jobStatuses');
-      const jobStatuses = (result.jobStatuses as Record<string, string>) || {};
-      jobStatuses[jobId] = 'applied';
-      await chrome.storage.local.set({ jobStatuses });
+      await persistJobStatus(jobId, JOB_STATUS.applied);
       console.log(`✅ Background: Current-tab job ${jobId} marked as applied in storage`);
     }
 
@@ -495,7 +681,9 @@ async function handleBulkApply(jobs: BulkJob[], visitorId: string): Promise<void
   };
 
   await chrome.storage.local.set({ bulkApplyState: state });
+  await chrome.storage.local.set({ bulkApplyTrace: [] });
   console.log(`🚀 Background: Starting bulk apply for ${jobs.length} jobs`);
+  await traceBulkApply('bulk_start', { total: jobs.length, visitorId: visitorId ? 'set' : 'MISSING' });
 
   try {
   for (let i = 0; i < jobs.length; i++) {
@@ -538,71 +726,43 @@ async function handleBulkApply(jobs: BulkJob[], visitorId: string): Promise<void
       // Bug 4 fix: Wait for FULL page render with element detection
       console.log(`📋 Background: [${i + 1}/${jobs.length}] Waiting for page to render...`);
       const pageReady = await waitForJobPageReady(tabId, 30000);
+      await traceBulkApply('page_ready', { jobId: job.linkedinJobId, title: job.title, tabId, ...pageReady });
 
       if (!pageReady.ready) {
         state.results[i] = { ...state.results[i], status: 'failed', error: 'Page load timeout', duration: Date.now() - jobStart };
         await chrome.storage.local.set({ bulkApplyState: state });
+        await traceBulkApply('tab_close', { reason: 'page_load_timeout', jobId: job.linkedinJobId, tabId });
         try { await chrome.tabs.remove(tabId); } catch {}
         continue;
       }
 
-      // Bug 7: Handle non-EA and already-applied as 'skipped'
-      if (pageReady.pageState === 'already_applied') {
-        console.log(`⏭️ Background: Skipping ${job.title} — already applied`);
-        state.results[i] = { ...state.results[i], status: 'skipped', error: 'Already applied', duration: Date.now() - jobStart };
-        // Also update jobStatuses
-        const sr = await chrome.storage.local.get('jobStatuses');
-        const js = (sr.jobStatuses as Record<string, string>) || {};
-        js[job.linkedinJobId] = 'applied';
-        await chrome.storage.local.set({ jobStatuses: js });
-        await chrome.storage.local.set({ bulkApplyState: state });
-        try { await chrome.tabs.remove(tabId); } catch {}
-        continue;
-      }
-
-      if (pageReady.pageState === 'no_longer_accepting') {
-        console.log(`🚫 Background: ${job.title} — no longer accepting applications`);
-        state.results[i] = { ...state.results[i], status: 'failed', error: 'No longer accepting applications', duration: Date.now() - jobStart };
-        const sr = await chrome.storage.local.get('jobStatuses');
-        const js = (sr.jobStatuses as Record<string, string>) || {};
-        js[job.linkedinJobId] = 'failed';
-        await chrome.storage.local.set({ jobStatuses: js });
-        await chrome.storage.local.set({ bulkApplyState: state });
-        try { await chrome.tabs.remove(tabId); } catch {}
-        continue;
-      }
-
-      if (pageReady.pageState === 'external_apply') {
-        console.log(`⏭️ Background: Skipping ${job.title} — not Easy Apply`);
-        state.results[i] = { ...state.results[i], status: 'skipped', error: 'Not Easy Apply', duration: Date.now() - jobStart };
-        const sr = await chrome.storage.local.get('jobStatuses');
-        const js = (sr.jobStatuses as Record<string, string>) || {};
-        js[job.linkedinJobId] = 'skipped';
-        await chrome.storage.local.set({ jobStatuses: js });
-        await chrome.storage.local.set({ bulkApplyState: state });
-        try { await chrome.tabs.remove(tabId); } catch {}
+      const pageSkip = terminalFromPageState(pageReady.pageState);
+      if (pageSkip) {
+        console.log(`⏭️ Background: Skipping ${job.title} — ${pageSkip.reason}`);
+        await recordBulkSkip(state, i, job.linkedinJobId, pageSkip, Date.now() - jobStart, tabId);
         continue;
       }
 
       // Send apply command
       console.log(`📋 Background: [${i + 1}/${jobs.length}] Applying to ${job.title}...`);
+      await traceBulkApply('apply_start', { jobId: job.linkedinJobId, tabId });
       let response = await sendApplyAndWaitForComplete(tabId, visitorId);
+      await traceBulkApply('apply_response', { jobId: job.linkedinJobId, response });
 
-      // Handle SDUI flow
-      if (response?.error === 'NAVIGATION_TO_APPLY_PAGE' && response?.navigatingTo) {
-        await chrome.tabs.update(tabId, { url: response.navigatingTo });
-        await new Promise(r => setTimeout(r, 3000));
-        const applyReady = await waitForContentScriptReady(tabId);
-        if (!applyReady) {
-          state.results[i] = { ...state.results[i], status: 'failed', error: 'Apply page timeout', duration: Date.now() - jobStart };
-          await chrome.storage.local.set({ bulkApplyState: state });
-          try { await chrome.tabs.remove(tabId); } catch {}
-          continue;
-        }
-        response = await sendApplyAndWaitForComplete(tabId, visitorId);
+      const resolved = await resolveApplyAttempt(tabId, visitorId, response);
+      if (resolved.skip) {
+        await recordBulkSkip(state, i, job.linkedinJobId, resolved.skip, Date.now() - jobStart, tabId);
+        continue;
       }
+      if (resolved.error) {
+        state.results[i] = { ...state.results[i], status: 'failed', error: publicApplyError(resolved.error), duration: Date.now() - jobStart };
+        await chrome.storage.local.set({ bulkApplyState: state });
+        try { await chrome.tabs.remove(tabId); } catch {}
+        continue;
+      }
+      response = resolved.response;
 
-      // Handle needs input — skip in bulk mode
+      // Handle needs input — skip in bulk mode (stays in queue for a later run)
       if (response?.needsInput) {
         state.results[i] = { ...state.results[i], status: 'skipped', error: `Needs input: ${response.needsInput.field}`, duration: Date.now() - jobStart };
         await chrome.storage.local.set({ bulkApplyState: state });
@@ -611,36 +771,42 @@ async function handleBulkApply(jobs: BulkJob[], visitorId: string): Promise<void
       }
 
       if (response?.success) {
-        // Mark applied in jobStatuses
-        const storageResult = await chrome.storage.local.get('jobStatuses');
-        const jobStatuses = (storageResult.jobStatuses as Record<string, string>) || {};
-        jobStatuses[job.linkedinJobId] = 'applied';
-        await chrome.storage.local.set({ jobStatuses });
-
+        await persistJobStatus(job.linkedinJobId, JOB_STATUS.applied);
         state.results[i] = { ...state.results[i], status: 'applied', duration: Date.now() - jobStart };
         console.log(`✅ Background: [${i + 1}/${jobs.length}] Applied to ${job.title}`);
       } else {
-        // Retry once
         console.log(`🔄 Background: [${i + 1}/${jobs.length}] Retrying ${job.title}...`);
         await new Promise(r => setTimeout(r, 3000));
-        const retryResponse = await sendApplyAndWaitForComplete(tabId, visitorId);
+        const retryResolved = await resolveApplyAttempt(
+          tabId,
+          visitorId,
+          await sendApplyAndWaitForComplete(tabId, visitorId),
+        );
 
-        if (retryResponse?.success) {
-          const storageResult = await chrome.storage.local.get('jobStatuses');
-          const jobStatuses = (storageResult.jobStatuses as Record<string, string>) || {};
-          jobStatuses[job.linkedinJobId] = 'applied';
-          await chrome.storage.local.set({ jobStatuses });
+        if (retryResolved.skip) {
+          await recordBulkSkip(state, i, job.linkedinJobId, retryResolved.skip, Date.now() - jobStart, tabId);
+          continue;
+        }
 
+        if (retryResolved.response?.success) {
+          await persistJobStatus(job.linkedinJobId, JOB_STATUS.applied);
           state.results[i] = { ...state.results[i], status: 'applied', duration: Date.now() - jobStart };
           console.log(`✅ Background: [${i + 1}/${jobs.length}] Applied to ${job.title} (retry)`);
         } else {
-          const errorMsg = retryResponse?.error || response?.error || 'Unknown error';
+          const errorMsg = publicApplyError(retryResolved.error || retryResolved.response?.error || response?.error);
           state.results[i] = { ...state.results[i], status: 'failed', error: errorMsg, duration: Date.now() - jobStart };
           console.log(`❌ Background: [${i + 1}/${jobs.length}] Failed: ${job.title} — ${errorMsg}`);
         }
       }
 
       // Close tab
+      await traceBulkApply('tab_close', {
+        reason: state.results[i].status,
+        error: state.results[i].error,
+        jobId: job.linkedinJobId,
+        tabId,
+        durationMs: Date.now() - jobStart,
+      });
       try { await chrome.tabs.remove(tabId); } catch {}
 
       // Persist progress
@@ -691,7 +857,7 @@ async function handleBulkApply(jobs: BulkJob[], visitorId: string): Promise<void
 // MESSAGE HANDLER
 // ============================================
 
-chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   console.log('Background received message:', request.action);
 
   // ---- Debug relay from content script ----
@@ -705,23 +871,14 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
     return false;
   }
 
-  // Forward description fetch to content script on a specific tab
+  // Forward LinkedIn page work to a content script, re-injecting after extension reload.
   if (request.action === 'fetchJobDescriptions') {
-    const tabId = request.tabId;
-    if (tabId) {
-      chrome.tabs.sendMessage(tabId, {
-        action: 'fetchJobDescriptions',
-        jobIds: request.jobIds,
-      }, (response: any) => {
-        if (chrome.runtime.lastError) {
-          sendResponse({ success: false, error: chrome.runtime.lastError.message });
-        } else {
-          sendResponse(response);
-        }
-      });
-    } else {
-      sendResponse({ success: false, error: 'No tabId provided' });
-    }
+    sendToLinkedInTab(
+      { action: 'fetchJobDescriptions', jobIds: request.jobIds },
+      linkedInTabIdFromSender(sender, request.tabId),
+      // Reloading LinkedIn would destroy the in-page iframe UI.
+      { allowReload: !sender.tab },
+    ).then(sendResponse);
     return true;
   }
 
@@ -765,19 +922,11 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
 
   // ---- LinkedIn API forwarding ----
   if (request.action === 'searchLinkedInJobs' || request.action === 'getJobDetails') {
-    chrome.tabs.query({ active: true, url: '*://www.linkedin.com/*' }, (tabs) => {
-      if (tabs[0]?.id) {
-        chrome.tabs.sendMessage(tabs[0].id, request, (response) => {
-          if (chrome.runtime.lastError) {
-            sendResponse({ success: false, error: chrome.runtime.lastError.message });
-          } else {
-            sendResponse(response);
-          }
-        });
-      } else {
-        sendResponse({ success: false, error: 'Please open a LinkedIn page first' });
-      }
-    });
+    sendToLinkedInTab(
+      request,
+      linkedInTabIdFromSender(sender, request.tabId),
+      { allowReload: !sender.tab },
+    ).then(sendResponse);
     return true;
   }
 
@@ -965,10 +1114,8 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
 
         // If successful, persist status and close the tab
         if (result?.success && jobId) {
-          chrome.storage.local.get('jobStatuses', (sr) => {
-            const jobStatuses = ((sr.jobStatuses as Record<string, string>) || {});
-            jobStatuses[jobId] = 'applied';
-            chrome.storage.local.set({ jobStatuses, lastSingleApplyResult: payload });
+          persistJobStatus(jobId, JOB_STATUS.applied).then(() => {
+            chrome.storage.local.set({ lastSingleApplyResult: payload });
           });
           try { chrome.tabs.remove(tabId); } catch {}
         } else {

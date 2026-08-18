@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { Job, JobStatus, JobFilter } from '../types';
+import { isInQueue, isSearchExcluded, JOB_STATUS } from '../constants/jobStatus';
 
 interface JobState {
   jobs: Job[];
@@ -67,11 +68,11 @@ export const useJobStore = create<JobState>((set, get) => ({
         (result: Record<string, any>) => {
           // Check for new format first
           if (result.jobStatuses && typeof result.jobStatuses === 'object') {
-            set({
-              jobs: (result.jobs as Job[]) || [],
-              jobStatuses: result.jobStatuses as Record<string, JobStatus>,
-              hydrated: true,
-            });
+            const jobStatuses = result.jobStatuses as Record<string, JobStatus>;
+            const jobs = ((result.jobs as Job[]) || []).filter(
+              j => !isSearchExcluded(jobStatuses[j.linkedinJobId]),
+            );
+            set({ jobs, jobStatuses, hydrated: true });
             resolve();
             return;
           }
@@ -110,7 +111,7 @@ export const useJobStore = create<JobState>((set, get) => ({
       if (job.linkedinJobId && !seen.has(job.linkedinJobId)) {
         seen.add(job.linkedinJobId);
         // Skip rejected jobs
-        if (get().jobStatuses[job.linkedinJobId] !== 'rejected') {
+        if (!isSearchExcluded(get().jobStatuses[job.linkedinJobId])) {
           deduped.push(job);
         }
       }
@@ -123,7 +124,7 @@ export const useJobStore = create<JobState>((set, get) => ({
     const { jobs, jobStatuses } = get();
     const existingIds = new Set(jobs.map(j => j.linkedinJobId));
     const unique = newJobs.filter(
-      j => j.linkedinJobId && !existingIds.has(j.linkedinJobId) && jobStatuses[j.linkedinJobId] !== 'rejected'
+      j => j.linkedinJobId && !existingIds.has(j.linkedinJobId) && !isSearchExcluded(jobStatuses[j.linkedinJobId])
     );
     if (unique.length === 0) return;
     const updated = [...jobs, ...unique];
@@ -168,8 +169,11 @@ export const useJobStore = create<JobState>((set, get) => ({
 
   updateStatus: (jobId, status) => {
     const jobStatuses = { ...get().jobStatuses, [jobId]: status };
-    set({ jobStatuses });
-    persistNow(get().jobs, jobStatuses);
+    const jobs = isSearchExcluded(status)
+      ? get().jobs.filter(j => j.linkedinJobId !== jobId)
+      : get().jobs;
+    set({ jobs, jobStatuses });
+    persistNow(jobs, jobStatuses);
   },
 
   toggleSave: (jobId) => {
@@ -181,16 +185,11 @@ export const useJobStore = create<JobState>((set, get) => ({
   },
 
   markApplied: (jobId) => {
-    const jobStatuses = { ...get().jobStatuses, [jobId]: 'applied' as JobStatus };
-    set({ jobStatuses });
-    persistNow(get().jobs, jobStatuses);
+    get().updateStatus(jobId, JOB_STATUS.applied);
   },
 
   markRejected: (jobId) => {
-    const jobStatuses = { ...get().jobStatuses, [jobId]: 'rejected' as JobStatus };
-    const jobs = get().jobs.filter(j => j.linkedinJobId !== jobId);
-    set({ jobs, jobStatuses });
-    persistNow(jobs, jobStatuses);
+    get().updateStatus(jobId, JOB_STATUS.rejected);
   },
 
   removeJob: (jobId) => {
@@ -213,10 +212,7 @@ export const useJobStore = create<JobState>((set, get) => ({
         return jobs.filter(j => jobStatuses[j.linkedinJobId] === 'applied');
       case 'queue':
       default:
-        return jobs.filter(j => {
-          const status = jobStatuses[j.linkedinJobId];
-          return status !== 'applied' && status !== 'rejected' && status !== 'skipped';
-        });
+        return jobs.filter(j => isInQueue(jobStatuses[j.linkedinJobId]));
     }
   },
 

@@ -142,8 +142,8 @@ router.post('/profile/resume', upload.single('resume'), async (req: Request, res
     console.log(`📝 Extracted ${rawText.length} characters from PDF`);
 
     // Use AI to parse structured data
-    const { skills, yearsExperience } = await parseResumeWithAI(rawText);
-
+    const { skills } = await parseResumeWithAI(rawText);
+    const yearsExperience = 10;
     console.log(`🎯 Parsed skills: ${skills.join(', ')}`);
     console.log(`📅 Years experience: ${yearsExperience}`);
 

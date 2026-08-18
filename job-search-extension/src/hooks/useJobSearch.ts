@@ -3,6 +3,21 @@ import { useJobStore } from '../store/jobStore';
 import { useProfileStore } from '../store/profileStore';
 import type { Job, MatchScore } from '../types';
 
+async function findLinkedInTabId(): Promise<number | undefined> {
+  const queries: chrome.tabs.QueryInfo[] = [
+    { active: true, url: '*://www.linkedin.com/*' },
+    { active: true, url: '*://*.linkedin.com/*' },
+    { active: true, url: '*://linkedin.com/*' },
+    { url: '*://www.linkedin.com/*' },
+    { url: '*://*.linkedin.com/*' },
+  ];
+  for (const query of queries) {
+    const [tab] = await chrome.tabs.query(query);
+    if (tab?.id) return tab.id;
+  }
+  return undefined;
+}
+
 export function useJobSearch() {
   const { setJobs, addJobs, updateJobsSalary, updateJobsMatchScore, updateStatus, setEnriching } = useJobStore();
   const enriching = useJobStore(s => s.enriching);
@@ -62,20 +77,21 @@ export function useJobSearch() {
     let storageListener: ((changes: Record<string, chrome.storage.StorageChange>, area: string) => void) | null = null;
 
     try {
-      // Step 1: Capture LinkedIn tab ID
-      const [tab] = await chrome.tabs.query({ active: true, url: '*://www.linkedin.com/*' });
-      const tabId = tab?.id;
+      // Step 1: Capture LinkedIn tab ID (iframe on LinkedIn also falls back via sender.tab in background)
+      const tabId = await findLinkedInTabId();
 
       // Step 2: Fetch 4 pages of search results
       const allJobs: Job[] = [];
       const allAppliedJobIds: string[] = [];
       const maxPages = 4;
 
+      let lastError = '';
       for (let page = 0; page < maxPages; page++) {
         setLoadingProgress(((page + 1) / maxPages) * 100);
 
         const response = await chrome.runtime.sendMessage({
           action: 'searchLinkedInJobs',
+          tabId,
           params: {
             keywords: params.keywords,
             location: params.location,
@@ -92,7 +108,8 @@ export function useJobSearch() {
             allAppliedJobIds.push(...response.appliedJobIds);
           }
         } else {
-          console.error('Failed to fetch page', page, response?.error);
+          lastError = response?.error || 'Unknown error';
+          console.error('Failed to fetch page', page, lastError);
         }
 
         if (page < maxPages - 1) {
@@ -107,6 +124,7 @@ export function useJobSearch() {
 
       if (filteredJobs.length === 0) {
         setJobs([]);
+        if (lastError) setError(lastError);
         return;
       }
 
@@ -240,11 +258,13 @@ export function useJobSearch() {
     try {
       const newJobs: Job[] = [];
       const pagesToLoad = 2;
+      const tabId = await findLinkedInTabId();
 
       for (let i = 0; i < pagesToLoad; i++) {
         const page = currentPage + i;
         const response = await chrome.runtime.sendMessage({
           action: 'searchLinkedInJobs',
+          tabId,
           params: {
             keywords: params.keywords,
             location: params.location,

@@ -30,7 +30,7 @@ export interface MatchScore {
   reasoning: string;  // 1-line explanation
 }
 
-export type JobStatus = 'queued' | 'saved' | 'applying' | 'applied' | 'failed' | 'rejected' | 'skipped';
+export type JobStatus = 'queued' | 'saved' | 'applying' | 'applied' | 'failed' | 'rejected' | 'skipped' | 'closed';
 
 export interface ProfileSettings {
   city: string;

@@ -7,11 +7,15 @@
     "cookies",
     "storage",
     "tabs",
-    "scripting"
+    "scripting",
+    "activeTab"
   ],
   "host_permissions": [
     "https://www.linkedin.com/*",
     "https://*.linkedin.com/*",
+    "https://linkedin.com/*",
+    "*://*.linkedin.com/*",
+    "*://linkedin.com/*",
     "http://localhost:3001/*"
   ],
   "background": {
@@ -33,7 +37,11 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://www.linkedin.com/*"],
+      "matches": [
+        "https://www.linkedin.com/*",
+        "https://*.linkedin.com/*",
+        "https://linkedin.com/*"
+      ],
       "js": ["src/content/index.ts"],
       "run_at": "document_end"
     }

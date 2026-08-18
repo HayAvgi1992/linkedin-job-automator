@@ -1,3 +1,27 @@
+export type StoredQuestionType = 'text' | 'select' | 'radio' | 'checkbox' | 'number' | 'file';
+
+const STORED_QUESTION_TYPES = new Set<StoredQuestionType>([
+  'text',
+  'select',
+  'radio',
+  'checkbox',
+  'number',
+  'file',
+]);
+
+/**
+ * Map extension field types to values allowed in QuestionAnswer.questionType.
+ * typeahead and textarea behave like text inputs; file is stored as-is.
+ */
+export function normalizeQuestionType(questionType?: string): StoredQuestionType {
+  if (!questionType) return 'text';
+  if (questionType === 'typeahead' || questionType === 'textarea') return 'text';
+  if (STORED_QUESTION_TYPES.has(questionType as StoredQuestionType)) {
+    return questionType as StoredQuestionType;
+  }
+  return 'text';
+}
+
 /**
  * Normalize question text for deduplication
  */

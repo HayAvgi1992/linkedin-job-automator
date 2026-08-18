@@ -6,7 +6,7 @@ export interface IQuestionAnswer extends Document {
   // Question identification
   questionHash: string;
   questionText: string;
-  questionType: 'text' | 'select' | 'radio' | 'checkbox' | 'number';
+  questionType: 'text' | 'select' | 'radio' | 'checkbox' | 'number' | 'file';
 
   // Answer
   answer: string;
@@ -38,7 +38,7 @@ const QuestionAnswerSchema = new Schema<IQuestionAnswer>(
     },
     questionType: {
       type: String,
-      enum: ['text', 'select', 'radio', 'checkbox', 'number'],
+      enum: ['text', 'select', 'radio', 'checkbox', 'number', 'file'],
       default: 'text',
     },
     answer: {

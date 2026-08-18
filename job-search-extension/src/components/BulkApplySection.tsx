@@ -4,6 +4,7 @@ import { useJobStore } from '../store/jobStore';
 import { useAutoApplyStore } from '../store/autoApplyStore';
 import { useAutoApply } from '../hooks/useAutoApply';
 import { BULK_APPLY_DELAY_BOUNDS } from '../constants/bulkApply';
+import { isBulkEligible, isInQueue } from '../constants/jobStatus';
 
 function clampDelay(seconds: number): number {
   if (Number.isNaN(seconds)) return BULK_APPLY_DELAY_BOUNDS.minSec;
@@ -51,15 +52,9 @@ export function BulkApplySection() {
   const isSingleRunning = isRunning && bulkProgress.total === 0;
 
   // Bug 1 fix: separate counts for total queue vs Easy Apply ready
-  const queueCount = jobs.filter(j => {
-    const s = jobStatuses[j.linkedinJobId];
-    return s !== 'applied' && s !== 'rejected' && s !== 'skipped';
-  }).length;
+  const queueCount = jobs.filter(j => isInQueue(jobStatuses[j.linkedinJobId])).length;
 
-  const readyToApply = jobs.filter(j => {
-    const s = jobStatuses[j.linkedinJobId];
-    return j.easyApply && s !== 'applied' && s !== 'rejected' && s !== 'skipped';
-  }).length;
+  const readyToApply = jobs.filter(j => isBulkEligible(jobStatuses[j.linkedinJobId], j.easyApply)).length;
 
   const nonEasyApply = queueCount - readyToApply;
   const appliedCount = jobs.filter(j => jobStatuses[j.linkedinJobId] === 'applied').length;

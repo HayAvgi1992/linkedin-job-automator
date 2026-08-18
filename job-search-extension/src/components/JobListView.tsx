@@ -7,6 +7,7 @@ import { useAutoApply } from '../hooks/useAutoApply';
 import { JobCard } from './JobCard';
 import { SkeletonCard } from './SkeletonCard';
 import type { ViewType, JobFilter } from '../types';
+import { isBulkEligible, isInQueue } from '../constants/jobStatus';
 
 interface JobListViewProps {
   onSetView: (view: ViewType) => void;
@@ -26,7 +27,7 @@ export function JobListView({ onSetView }: JobListViewProps) {
   };
 
   const handleApply = (job: typeof jobs[0]) => {
-    if (job.easyApply && jobStatuses[job.linkedinJobId] !== 'applied') {
+    if (isBulkEligible(jobStatuses[job.linkedinJobId], job.easyApply)) {
       applyToJob(job);
     } else {
       markApplied(job.linkedinJobId);
@@ -40,10 +41,7 @@ export function JobListView({ onSetView }: JobListViewProps) {
     markRejected(jobId);
   };
 
-  const queueJobs = jobs.filter(j => {
-    const s = jobStatuses[j.linkedinJobId];
-    return s !== 'applied' && s !== 'rejected' && s !== 'skipped';
-  });
+  const queueJobs = jobs.filter(j => isInQueue(jobStatuses[j.linkedinJobId]));
   const queueCount = queueJobs.length;
   const easyApplyCount = queueJobs.filter(j => j.easyApply).length;
   const savedCount = jobs.filter(j => jobStatuses[j.linkedinJobId] === 'saved').length;

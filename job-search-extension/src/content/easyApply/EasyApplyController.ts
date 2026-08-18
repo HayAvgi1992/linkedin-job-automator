@@ -3,7 +3,9 @@
  * Automates LinkedIn Easy Apply form filling
  */
 
+import { APPLY_OUTCOME, PAGE_STATE, isAppliedLabel, isEasyApplyLabel } from '../../constants/apply';
 import { SELECTORS } from './selectors';
+import { applyResultFromPage, detectJobPageState } from './pageState';
 
 interface FormField {
   id: string;
@@ -13,6 +15,126 @@ interface FormField {
   options?: string[];
   element: HTMLElement;
   currentValue?: string;
+  /** True when label came from placeholder/aria only (no associated label element). */
+  labelFromPlaceholder?: boolean;
+}
+
+const GENERIC_FIELD_LABELS = new Set([
+  'search',
+  'search...',
+  'type to search',
+  'search location',
+  'search for location',
+]);
+
+function isGenericFieldLabel(label: string): boolean {
+  const normalized = label.trim().toLowerCase().replace(/\.+$/, '');
+  return GENERIC_FIELD_LABELS.has(normalized);
+}
+
+function isLocationFieldLabel(label: string): boolean {
+  const lower = label.toLowerCase();
+  return /\b(city|location|loc\b|address|where do you live)\b/.test(lower);
+}
+
+/** Typeaheads expect short entity search terms, not prose answers. */
+function isValidTypeaheadAnswer(answer: string): boolean {
+  const trimmed = answer.trim();
+  if (!trimmed || trimmed.length > 50) return false;
+  if (trimmed.split(/\s+/).length > 6) return false;
+  return true;
+}
+
+function resolveFieldLabel(
+  input: HTMLInputElement | HTMLTextAreaElement,
+  fallback: string,
+): { label: string; labelFromPlaceholder: boolean } {
+  const labelFor = input.id ? document.querySelector(`label[for="${input.id}"]`) : null;
+  const parentLabel = input.closest('label');
+  const ariaLabel = input.getAttribute('aria-label')?.trim() || '';
+  const realLabel = labelFor?.textContent?.trim() || parentLabel?.textContent?.trim() || ariaLabel;
+  const placeholder = input.placeholder?.trim() || '';
+  if (realLabel) {
+    return { label: realLabel, labelFromPlaceholder: false };
+  }
+  if (placeholder) {
+    return { label: placeholder, labelFromPlaceholder: true };
+  }
+  return { label: fallback, labelFromPlaceholder: true };
+}
+
+/** True when an element is the Easy Apply modal/form — not a random LinkedIn dialog or search UI. */
+function isEasyApplyContainer(el: Element | null): boolean {
+  if (!el) return false;
+
+  const hasEasyApplyMarkers = (root: ParentNode): boolean => {
+    if (root.querySelector('[data-test-modal-id="easy-apply-modal"]')) return true;
+    if (root.querySelector('.jobs-easy-apply-modal, .jobs-easy-apply-content')) return true;
+    if (root.querySelector('button[data-easy-apply-next-button]')) return true;
+    if (root.querySelector('button[aria-label="Submit application"]')) return true;
+    if (root.querySelector('.jobs-easy-apply-footer, .jobs-easy-apply-form-section__footer')) return true;
+
+    const formElements = root.querySelectorAll('.fb-dash-form-element');
+    for (const fe of formElements) {
+      const label = fe.querySelector('label')?.textContent?.trim() || '';
+      if (label && !isGenericFieldLabel(label)) return true;
+    }
+
+    // SDUI full-page apply — form may be loading before fb-dash markers appear
+    if (window.location.href.includes('/apply')) {
+      if (root.querySelector('button[data-easy-apply-next-button], button[aria-label="Submit application"]')) return true;
+      if (root.querySelector('form input, form select, form textarea')) return true;
+    }
+
+    // Modal overlay shell visible while form is still rendering
+    if (root.querySelector('[data-test-modal-id="easy-apply-modal"], .jobs-easy-apply-modal')) return true;
+
+    return false;
+  };
+
+  const htmlEl = el as HTMLElement;
+  if (htmlEl.getBoundingClientRect().width < 50) return false;
+
+  let node: Element | null = htmlEl;
+  while (node) {
+    if (hasEasyApplyMarkers(node)) return true;
+    node = node.parentElement;
+  }
+  return hasEasyApplyMarkers(htmlEl);
+}
+
+/** DOM root to search for apply buttons/fields — null when the modal is not actually open. */
+function getApplySearchRoot(): Element | ShadowRoot | Document | null {
+  if (currentShadowRoot) {
+    const host = currentShadowRoot.host as Element;
+    if (isEasyApplyContainer(host) || isEasyApplyContainer(currentShadowRoot.querySelector('[role="dialog"]'))) {
+      return currentShadowRoot;
+    }
+  }
+
+  const candidates = [
+    document.querySelector('[data-test-modal-id="easy-apply-modal"]'),
+    document.querySelector('.jobs-easy-apply-modal'),
+    document.querySelector('.jobs-easy-apply-content'),
+    ...Array.from(document.querySelectorAll('.artdeco-modal, [role="dialog"]')),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && isEasyApplyContainer(candidate)) {
+      return candidate as HTMLElement;
+    }
+  }
+
+  if (window.location.href.includes('/apply')) {
+    const sduiRoot = document.querySelector('.jobs-easy-apply-content, main form, main');
+    if (sduiRoot) {
+      if (isEasyApplyContainer(sduiRoot)) return sduiRoot;
+      if (sduiRoot.querySelector('input, select, textarea, .fb-dash-form-element, button[data-easy-apply-next-button]')) {
+        return sduiRoot;
+      }
+    }
+  }
+
+  return null;
 }
 
 interface AutoApplyResult {
@@ -30,6 +152,46 @@ interface AutoApplyResult {
 
 // Utility to wait
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+function getJobIdFromUrl(url = window.location.href): string | null {
+  const match = url.match(/\/jobs\/view\/(\d+)/);
+  return match ? match[1] : null;
+}
+
+function buildSduiApplyUrl(jobId: string): string {
+  return `https://www.linkedin.com/jobs/view/${jobId}/apply/?openSDUIApplyFlow=true`;
+}
+
+function sduiNavigationResult(applyUrl: string): AutoApplyResult {
+  return { success: false, error: APPLY_OUTCOME.navigationToApplyPage, navigatingTo: applyUrl };
+}
+
+/** Poll until the apply form is present (modal or SDUI page). */
+async function waitForApplyContext(maxWait = 10000): Promise<boolean> {
+  const start = Date.now();
+  while (Date.now() - start < maxWait) {
+    if (getApplySearchRoot()) return true;
+    if (window.location.href.includes('/apply') && document.querySelector(
+      '.jobs-easy-apply-content, .fb-dash-form-element, button[data-easy-apply-next-button], form input, form select',
+    )) {
+      return true;
+    }
+    await sleep(400);
+  }
+  return false;
+}
+
+function resolveApplyUrlFromButton(btn: HTMLElement): string | null {
+  const href =
+    btn.getAttribute('href') ||
+    btn.querySelector('a[href*="/apply"]')?.getAttribute('href') ||
+    '';
+  if (href.includes('/apply')) {
+    return href.startsWith('http') ? href : `https://www.linkedin.com${href}`;
+  }
+  const jobId = getJobIdFromUrl();
+  return jobId ? buildSduiApplyUrl(jobId) : null;
+}
 
 // Utility to wait for element with multiple selector fallbacks
 async function waitForElement(selector: string, timeout = 5000): Promise<HTMLElement | null> {
@@ -101,70 +263,48 @@ function findButtonByText(texts: string[], searchRoot?: Element | ShadowRoot | D
   return null;
 }
 
-// Find Next button - searches Shadow DOM first, then main document
+// Find Next button — only inside the Easy Apply modal, never page-level primary buttons
 function findNextButton(): HTMLElement | null {
+  const root = getApplySearchRoot();
+  if (!root) return null;
+
   const selectors = [
     'button[data-easy-apply-next-button]',
     'button[aria-label="Continue to next step"]',
     'button[aria-label="Next"]',
     'footer button.artdeco-button--primary',
-    'button.artdeco-button--primary', // Generic primary button
   ];
 
-  // Search Shadow DOM first
-  if (currentShadowRoot) {
-    for (const selector of selectors) {
-      const btn = currentShadowRoot.querySelector(selector) as HTMLElement;
-      if (btn && btn.offsetParent !== null) {
-        console.log(`✅ Found Next button in Shadow DOM via: ${selector}`);
-        return btn;
-      }
-    }
-  }
-
-  // Then search main document
   for (const selector of selectors) {
-    const btn = document.querySelector(selector) as HTMLElement;
+    const btn = (root as ParentNode).querySelector(selector) as HTMLElement;
     if (btn && btn.offsetParent !== null) {
-      console.log(`✅ Found Next button in document via: ${selector}`);
+      console.log(`✅ Found Next button via: ${selector}`);
       return btn;
     }
   }
 
-  // Fallback to text search (which now checks Shadow DOM too)
-  return findButtonByText(['next', 'continue']);
+  return findButtonByText(['next', 'continue'], root as Element);
 }
 
-// Find Submit button - searches Shadow DOM first, then main document
+// Find Submit button — only inside the Easy Apply modal
 function findSubmitButton(): HTMLElement | null {
+  const root = getApplySearchRoot();
+  if (!root) return null;
+
   const selectors = [
     'button[aria-label="Submit application"]',
     'button[aria-label="Submit"]',
-    'button[type="submit"]',
   ];
 
-  // Search Shadow DOM first
-  if (currentShadowRoot) {
-    for (const selector of selectors) {
-      const btn = currentShadowRoot.querySelector(selector) as HTMLElement;
-      if (btn && btn.offsetParent !== null) {
-        console.log(`✅ Found Submit button in Shadow DOM via: ${selector}`);
-        return btn;
-      }
-    }
-  }
-
-  // Then search main document
   for (const selector of selectors) {
-    const btn = document.querySelector(selector) as HTMLElement;
+    const btn = (root as ParentNode).querySelector(selector) as HTMLElement;
     if (btn && btn.offsetParent !== null) {
-      console.log(`✅ Found Submit button in document via: ${selector}`);
+      console.log(`✅ Found Submit button via: ${selector}`);
       return btn;
     }
   }
 
-  // Fallback to text search (which now checks Shadow DOM too)
-  return findButtonByText(['submit application', 'submit']);
+  return findButtonByText(['submit application'], root as Element);
 }
 
 // Find modal or apply form using multiple strategies
@@ -188,12 +328,10 @@ function findModal(): HTMLElement | null {
     if ((el as any).shadowRoot) {
       shadowRoots++;
       const shadow = (el as any).shadowRoot as ShadowRoot;
-      // Try to find modal inside shadow DOM
-      const shadowModal = shadow.querySelector('[data-test-modal], .jobs-easy-apply-modal, .artdeco-modal, [role="dialog"]');
-      if (shadowModal) {
-        console.log('  🔔 Found modal inside Shadow DOM!', el.tagName, el.className);
+      const shadowModal = shadow.querySelector('[data-test-modal-id="easy-apply-modal"], .jobs-easy-apply-modal, .jobs-easy-apply-content, [role="dialog"]');
+      if (shadowModal && isEasyApplyContainer(shadowModal)) {
+        console.log('  🔔 Found Easy Apply modal inside Shadow DOM!', el.tagName, el.className);
         modalInShadow = shadowModal as HTMLElement;
-        // Store the shadow root for button finding
         currentShadowRoot = shadow;
         console.log('  📌 Stored Shadow DOM root for button searches');
       }
@@ -231,93 +369,58 @@ function findModal(): HTMLElement | null {
     });
   }
 
-  // Strategy 1a: Find by data-test-modal attribute (newer LinkedIn UI uses empty value)
-  const dataTestModal = document.querySelector('[data-test-modal]') as HTMLElement;
-  if (dataTestModal) {
-    const rect = dataTestModal.getBoundingClientRect();
-    console.log(`  Found [data-test-modal], rect: ${rect.width}x${rect.height}`);
-    if (rect.width > 0 && rect.height > 0) {
-      console.log('✅ Found modal via [data-test-modal]');
-      return dataTestModal;
-    }
-  }
-
-  // Strategy 1b: Find the Easy Apply modal by data-test-modal-id (older LinkedIn UI)
+  // Strategy 1a: Easy Apply modal via data-test-modal-id (definitive marker)
   const easyApplyOverlay = document.querySelector('[data-test-modal-id="easy-apply-modal"]') as HTMLElement;
-  if (easyApplyOverlay) {
-    console.log('  Found easyApplyOverlay, checking inside...');
-    // Get the actual dialog inside the overlay
+  if (easyApplyOverlay && isEasyApplyContainer(easyApplyOverlay)) {
     const dialog = easyApplyOverlay.querySelector('[role="dialog"], .artdeco-modal, .jobs-easy-apply-modal') as HTMLElement;
-    if (dialog) {
-      console.log('✅ Found Easy Apply modal via data-test-modal-id > dialog');
-      return dialog;
-    }
-    // If no dialog inside, the overlay itself contains the form
-    if (easyApplyOverlay.querySelector('form')) {
-      console.log('✅ Found Easy Apply modal via data-test-modal-id (overlay with form)');
-      return easyApplyOverlay;
-    }
-    // Even if no form yet, return the overlay if it has content
-    if (easyApplyOverlay.children.length > 0) {
-      console.log('✅ Found Easy Apply overlay with content (no form yet)');
-      return easyApplyOverlay;
-    }
+    console.log('✅ Found Easy Apply modal via data-test-modal-id');
+    return dialog || easyApplyOverlay;
   }
 
-  // Strategy 2: Find .jobs-easy-apply-modal directly
+  // Strategy 2: .jobs-easy-apply-modal directly
   const jobsModal = document.querySelector('.jobs-easy-apply-modal') as HTMLElement;
-  if (jobsModal) {
+  if (jobsModal && isEasyApplyContainer(jobsModal)) {
     const rect = jobsModal.getBoundingClientRect();
-    console.log(`  .jobs-easy-apply-modal rect: ${rect.width}x${rect.height}`);
     if (rect.width > 0 && rect.height > 0) {
       console.log('✅ Found modal via .jobs-easy-apply-modal');
       return jobsModal;
     }
   }
 
-  // Strategy 3: Find any artdeco-modal with a form inside
+  // Strategy 3: artdeco-modal only when it contains Easy Apply markers
   const artdecoModals = document.querySelectorAll('.artdeco-modal');
   for (const modal of artdecoModals) {
     const htmlEl = modal as HTMLElement;
+    if (!isEasyApplyContainer(htmlEl)) continue;
     const rect = htmlEl.getBoundingClientRect();
-    console.log(`  .artdeco-modal rect: ${rect.width}x${rect.height}, hasForm: ${!!htmlEl.querySelector('form')}`);
-    if (rect.width > 0 && rect.height > 0 && htmlEl.querySelector('form')) {
-      console.log('✅ Found modal via .artdeco-modal with form');
-      return htmlEl;
-    }
-    // Even without a form, if it's visible, it might be loading
     if (rect.width > 0 && rect.height > 0) {
-      console.log('✅ Found visible .artdeco-modal (no form yet, might be loading)');
+      console.log('✅ Found Easy Apply modal via .artdeco-modal');
       return htmlEl;
     }
   }
 
-  // Strategy 4: Find dialog with role="dialog" that has form content
+  // Strategy 4: role="dialog" only when it contains Easy Apply markers
   const dialogs = document.querySelectorAll('[role="dialog"]');
   for (const dialog of dialogs) {
     const htmlEl = dialog as HTMLElement;
+    if (!isEasyApplyContainer(htmlEl)) continue;
     const rect = htmlEl.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0 && htmlEl.querySelector('form, input, select')) {
-      console.log('✅ Found modal via [role="dialog"] with form content');
-      return htmlEl;
-    }
-    // Even without form content, if visible, return it
     if (rect.width > 0 && rect.height > 0) {
-      console.log('✅ Found visible [role="dialog"] (checking for any inputs...)');
+      console.log('✅ Found Easy Apply modal via [role="dialog"]');
       return htmlEl;
     }
   }
 
-  // Strategy 5: Check if we're on an SDUI apply page (full-page flow)
+  // Strategy 5: SDUI full-page apply flow
   if (window.location.href.includes('/apply')) {
-    const form = document.querySelector('main form, form') as HTMLElement;
-    if (form) {
+    const sduiRoot = document.querySelector('.jobs-easy-apply-content, main form') as HTMLElement;
+    if (sduiRoot && isEasyApplyContainer(sduiRoot)) {
       console.log('✅ Found SDUI apply form');
-      return form;
+      return sduiRoot;
     }
   }
 
-  console.log('❌ No modal/form found');
+  console.log('❌ No Easy Apply modal/form found');
   return null;
 }
 
@@ -341,15 +444,17 @@ export class EasyApplyController {
     const ariaSelectors = [
       '[aria-label="Easy Apply to this job"]',
       '[aria-label*="Easy Apply"]',
+      '[aria-label*="Candidature simplifiée"]',
       '[data-view-name="job-apply-button"]',
     ];
 
     for (const selector of ariaSelectors) {
       const element = document.querySelector(selector) as HTMLElement;
-      if (element) {
-        console.log(`Found Easy Apply element via aria selector: ${selector}`);
-        return element;
-      }
+      if (!element) continue;
+      const label = `${element.textContent || ''} ${element.getAttribute('aria-label') || ''}`;
+      if (isAppliedLabel(label) || !isEasyApplyLabel(label)) continue;
+      console.log(`Found Easy Apply element via aria selector: ${selector}`);
+      return element;
     }
 
     // Strategy 2: Direct button/anchor selectors (new and old LinkedIn UI)
@@ -371,8 +476,8 @@ export class EasyApplyController {
         // Verify it's an Easy Apply button by checking text or aria
         const text = btn.textContent?.toLowerCase() || '';
         const ariaLabel = btn.getAttribute('aria-label')?.toLowerCase() || '';
-        if (text.includes('easy apply') || ariaLabel.includes('easy apply') ||
-            btn.classList.contains('jobs-apply-button')) {
+        if (isAppliedLabel(`${text} ${ariaLabel}`)) continue;
+        if (isEasyApplyLabel(`${text} ${ariaLabel}`)) {
           console.log(`Found Easy Apply button via selector: ${selector}`);
           return btn;
         }
@@ -383,7 +488,7 @@ export class EasyApplyController {
     const allButtons = document.querySelectorAll('button');
     for (const btn of allButtons) {
       const text = btn.textContent?.trim().toLowerCase() || '';
-      if (text === 'easy apply' || text.includes('easy apply')) {
+      if (text === 'easy apply' || text.includes('easy apply') || text.includes('candidature simplifiée')) {
         console.log('Found Easy Apply button via button text content');
         return btn as HTMLElement;
       }
@@ -394,8 +499,7 @@ export class EasyApplyController {
     for (const anchor of allAnchors) {
       const text = anchor.textContent?.trim().toLowerCase() || '';
       const href = anchor.getAttribute('href') || '';
-      if ((text.includes('easy apply') || href.includes('/apply/')) &&
-          !href.includes('offsite')) {
+      if (isEasyApplyLabel(text) && !href.includes('offsite')) {
         console.log('Found Easy Apply anchor via text/href');
         return anchor as HTMLElement;
       }
@@ -458,6 +562,9 @@ export class EasyApplyController {
       console.log('🚀 Starting Easy Apply automation');
       console.log('📍 Current URL:', window.location.href);
 
+      const terminal = applyResultFromPage();
+      if (terminal) return terminal;
+
       // Check if we're already on an apply page (SDUI flow)
       const isApplyPage = window.location.href.includes('/apply');
       console.log(`Is apply page: ${isApplyPage}`);
@@ -470,7 +577,20 @@ export class EasyApplyController {
       if (isApplyPage && modal) {
         console.log('📋 Already on apply page with form, proceeding to fill');
       } else if (!modal) {
-        // Step 2: Find and click Easy Apply button
+        const jobId = getJobIdFromUrl();
+
+        // LinkedIn 2025+ SDUI: Easy Apply opens a full /apply/ page, not a modal.
+        // Only do this when the job page actually looks like Easy Apply.
+        if (!isApplyPage && jobId && detectJobPageState() === PAGE_STATE.easyApply) {
+          const applyUrl = buildSduiApplyUrl(jobId);
+          console.log('📋 SDUI flow: navigating directly to apply page:', applyUrl);
+          return sduiNavigationResult(applyUrl);
+        }
+
+        const blocked = applyResultFromPage();
+        if (blocked) return blocked;
+
+        // Step 2: Find and click Easy Apply button (legacy modal flow fallback)
         const easyApplyBtn = this.findEasyApplyButton();
         if (!easyApplyBtn) {
           // If we're on an apply page but couldn't find the form, wait a bit more
@@ -479,10 +599,10 @@ export class EasyApplyController {
             await sleep(2000);
             modal = findModal();
             if (!modal) {
-              return { success: false, error: 'Application form not found on apply page. Try refreshing.' };
+              return applyResultFromPage() || { success: false, error: 'Application form not found on apply page. Try refreshing.' };
             }
           } else {
-            return { success: false, error: 'Easy Apply button not found. Make sure you are on a job page with Easy Apply.' };
+            return applyResultFromPage() || { success: false, error: 'Easy Apply button not found. Make sure you are on a job page with Easy Apply.' };
           }
         } else {
           console.log(`Found Easy Apply element: ${easyApplyBtn.tagName}, text: "${easyApplyBtn.textContent?.trim().substring(0, 30)}"`);
@@ -490,19 +610,16 @@ export class EasyApplyController {
           console.log(`  aria-label: ${easyApplyBtn.getAttribute('aria-label')}`);
 
           // Check if this is an SDUI anchor (new LinkedIn flow that navigates to a separate apply page)
-          const href = easyApplyBtn.getAttribute('href');
-          if (easyApplyBtn.tagName === 'A' && href && href.includes('/apply/')) {
-            console.log('📋 SDUI flow detected - anchor tag with apply URL');
-            console.log('   Returning navigation URL for popup to handle');
-            // Return special response so popup can navigate the tab to the apply page
-            return {
-              success: false,
-              error: 'NAVIGATION_TO_APPLY_PAGE',
-              navigatingTo: href.startsWith('http') ? href : `https://www.linkedin.com${href}`,
-            };
+          const applyUrl = resolveApplyUrlFromButton(easyApplyBtn);
+          if (applyUrl) {
+            console.log('📋 SDUI flow detected from button — navigating to', applyUrl);
+            return sduiNavigationResult(applyUrl);
           }
 
           console.log('🖱️ Clicking Easy Apply button using multiple strategies...');
+          easyApplyBtn.scrollIntoView({ block: 'center', behavior: 'auto' });
+          await sleep(300);
+          const urlBeforeClick = window.location.href;
 
           // Set up MutationObserver to detect modal being added to DOM
           let modalDetected = false;
@@ -603,9 +720,15 @@ export class EasyApplyController {
 
           // If we caught the modal via observer, use it directly
           if (modalDetected && modalElement) {
-            console.log('✅ Using modal element captured by MutationObserver');
-            observer.disconnect();
-            modal = modalElement;
+            if (isEasyApplyContainer(modalElement)) {
+              console.log('✅ Using modal element captured by MutationObserver');
+              observer.disconnect();
+              modal = modalElement;
+            } else {
+              console.log('⚠️ MutationObserver found a dialog but it is not Easy Apply — ignoring');
+              modalDetected = false;
+              modalElement = null;
+            }
           } else {
             // CRITICAL DEBUG: Can we even access the DOM at all?
             const totalElements = document.querySelectorAll('*').length;
@@ -631,24 +754,31 @@ export class EasyApplyController {
             console.log(`  MutationObserver final result: modalDetected = ${modalDetected}`);
             if (modalDetected && modalElement) {
               console.log('✅ Modal appeared during extended wait!');
-              modal = modalElement;
+              if (isEasyApplyContainer(modalElement)) {
+                modal = modalElement;
+              } else {
+                modalDetected = false;
+                modalElement = null;
+              }
             }
 
             // Now stop observing
             observer.disconnect();
           }
 
-          // Check if URL changed (SDUI navigation happened)
-          if (window.location.href.includes('/apply')) {
-            console.log('📋 Navigation to apply page detected, re-running detection');
-            await sleep(1000);
+          // Check if URL changed (SDUI navigation happened via click)
+          if (window.location.href.includes('/apply') && !urlBeforeClick.includes('/apply')) {
+            console.log('📋 Navigation to apply page detected after click');
+            await waitForApplyContext(12000);
             modal = findModal();
-            if (modal) {
-              console.log('✅ Found form on apply page');
-            }
           }
 
           // Try multiple times to find the modal
+          if (!modal) {
+            const clickOpened = await waitForApplyContext(6000);
+            if (clickOpened) modal = findModal();
+          }
+
           if (!modal) {
             for (let attempt = 1; attempt <= 10; attempt++) {
               modal = findModal();
@@ -711,14 +841,15 @@ export class EasyApplyController {
               console.log(`    [${i}]: ${el.className.substring(0, 80)}`);
             });
 
-            // Check if there's a "not available" message
-            const notAvailable = document.querySelector('.jobs-apply-button--disabled, [class*="not-available"]');
-            if (notAvailable) {
-              return {
-                success: false,
-                error: 'Easy Apply not available for this job (may be closed or already applied).',
-                canResume: false
-              };
+            const afterClick = applyResultFromPage();
+            if (afterClick) return afterClick;
+
+            // Last resort: direct SDUI navigation only for a live Easy Apply listing
+            const fallbackJobId = getJobIdFromUrl();
+            if (fallbackJobId && !window.location.href.includes('/apply') && detectJobPageState() === PAGE_STATE.easyApply) {
+              const applyUrl = buildSduiApplyUrl(fallbackJobId);
+              console.log('📋 Click did not open modal — falling back to SDUI URL:', applyUrl);
+              return sduiNavigationResult(applyUrl);
             }
 
             return {
@@ -732,12 +863,29 @@ export class EasyApplyController {
 
       console.log('📋 Modal opened, starting form automation');
 
+      if (!getApplySearchRoot()) {
+        return applyResultFromPage() || {
+          success: false,
+          error: 'Easy Apply modal did not open. No apply form detected on page.',
+          questionsAnswered,
+        };
+      }
+
       // Process each step until we reach submit
       let maxSteps = 10; // Safety limit
       let currentStep = 0;
 
       while (currentStep < maxSteps) {
         currentStep++;
+
+        if (!getApplySearchRoot()) {
+          return {
+            success: false,
+            error: 'Easy Apply modal closed before form could be completed',
+            questionsAnswered,
+          };
+        }
+
         try { chrome.runtime.sendMessage({ action: '_debug', msg: `Step ${currentStep} | URL: ${window.location.href}` }); } catch {}
 
         // Get current section type
@@ -815,6 +963,15 @@ export class EasyApplyController {
           // AI sometimes returns indices ("2") or free-text instead of actual
           // option values ("Yes"), which silently fails to fill the dropdown.
           let validAnswer = answer;
+          if (answer && field.type === 'typeahead' && !isValidTypeaheadAnswer(answer)) {
+            try {
+              chrome.runtime.sendMessage({
+                action: '_debug',
+                msg: `Typeahead answer too long for "${field.label}" — skipping auto-fill`,
+              });
+            } catch {}
+            validAnswer = null;
+          }
           if (answer && field.type === 'select') {
             const selectEl = field.element as HTMLSelectElement;
             const matchedOpt = Array.from(selectEl.options).find(
@@ -949,7 +1106,11 @@ export class EasyApplyController {
         }
       }
 
-      return { success: true, questionsAnswered };
+      return {
+        success: false,
+        error: 'Easy Apply form was not completed — submit step was never reached',
+        questionsAnswered,
+      };
 
     } catch (error: any) {
       console.error('Auto-apply error:', error);
@@ -967,7 +1128,9 @@ export class EasyApplyController {
    * Get current section title from modal
    */
   private getCurrentSectionTitle(): string {
-    const titleEl = (currentShadowRoot || document).querySelector(SELECTORS.sectionTitle);
+    const root = getApplySearchRoot();
+    if (!root) return '';
+    const titleEl = (root as ParentNode).querySelector(SELECTORS.sectionTitle);
     return titleEl?.textContent?.trim() || '';
   }
 
@@ -976,68 +1139,50 @@ export class EasyApplyController {
    */
   private detectFormFields(): FormField[] {
     const fields: FormField[] = [];
-
-    // Strategy 1: Standard LinkedIn form elements - check Shadow DOM first
-    let formElements: NodeListOf<Element>;
-    if (currentShadowRoot) {
-      formElements = currentShadowRoot.querySelectorAll(SELECTORS.formElement);
-      console.log(`Found ${formElements.length} form elements via standard selector in Shadow DOM`);
-    } else {
-      formElements = document.querySelectorAll(SELECTORS.formElement);
-      console.log(`Found ${formElements.length} form elements via standard selector in document`);
+    const root = getApplySearchRoot();
+    if (!root) {
+      console.log('No Easy Apply container open — skipping field detection');
+      return fields;
     }
+
+    // Standard LinkedIn form elements within the apply modal only
+    const formElements = (root as ParentNode).querySelectorAll(SELECTORS.formElement);
+    console.log(`Found ${formElements.length} form elements in Easy Apply container`);
 
     formElements.forEach((element, index) => {
       const field = this.parseFormElement(element, index);
       if (field) fields.push(field);
     });
 
-    // Strategy 2: If no fields found, try broader selectors
+    // Broader search only inside the validated apply container
     if (fields.length === 0) {
-      console.log('No fields via standard selector, trying broader search...');
+      console.log('No fields via standard selector, trying broader search inside apply container...');
+      const container = root as Element;
 
-      // Find all inputs/selects/textareas within the modal or form
-      const modal = findModal();
-      // Check Shadow DOM for form if no modal found
-      let container: Element | null = modal;
-      if (!container && currentShadowRoot) {
-        container = currentShadowRoot.querySelector('form');
-        console.log('  Searching for form in Shadow DOM:', !!container);
-      }
-      if (!container) {
-        container = document.querySelector('form');
-      }
+      container.querySelectorAll('select').forEach((select, idx) => {
+        const field = this.parseSelectElement(select as HTMLSelectElement, idx);
+        if (field) fields.push(field);
+      });
 
-      if (container) {
-        // Find selects
-        container.querySelectorAll('select').forEach((select, idx) => {
-          const field = this.parseSelectElement(select as HTMLSelectElement, idx);
+      container.querySelectorAll('input[type="text"], input:not([type])').forEach((input, idx) => {
+        const field = this.parseInputElement(input as HTMLInputElement, fields.length + idx);
+        if (field && !isGenericFieldLabel(field.label)) fields.push(field);
+      });
+
+      container.querySelectorAll('textarea').forEach((textarea, idx) => {
+        const field = this.parseTextareaElement(textarea as HTMLTextAreaElement, fields.length + idx);
+        if (field) fields.push(field);
+      });
+
+      const radioGroups = new Set<string>();
+      container.querySelectorAll('input[type="radio"]').forEach(radio => {
+        const name = (radio as HTMLInputElement).name;
+        if (name && !radioGroups.has(name)) {
+          radioGroups.add(name);
+          const field = this.parseRadioGroup(container, name, fields.length);
           if (field) fields.push(field);
-        });
-
-        // Find text inputs
-        container.querySelectorAll('input[type="text"], input:not([type])').forEach((input, idx) => {
-          const field = this.parseInputElement(input as HTMLInputElement, fields.length + idx);
-          if (field) fields.push(field);
-        });
-
-        // Find textareas
-        container.querySelectorAll('textarea').forEach((textarea, idx) => {
-          const field = this.parseTextareaElement(textarea as HTMLTextAreaElement, fields.length + idx);
-          if (field) fields.push(field);
-        });
-
-        // Find radio groups
-        const radioGroups = new Set<string>();
-        container.querySelectorAll('input[type="radio"]').forEach(radio => {
-          const name = (radio as HTMLInputElement).name;
-          if (name && !radioGroups.has(name)) {
-            radioGroups.add(name);
-            const field = this.parseRadioGroup(container, name, fields.length);
-            if (field) fields.push(field);
-          }
-        });
-      }
+        }
+      });
 
       console.log(`Found ${fields.length} fields via broader search`);
     }
@@ -1158,12 +1303,7 @@ export class EasyApplyController {
     // Skip hidden or submit inputs
     if (input.type === 'hidden' || input.type === 'submit') return null;
 
-    // Try to find associated label
-    const labelFor = input.id ? document.querySelector(`label[for="${input.id}"]`) : null;
-    const parentLabel = input.closest('label');
-    const ariaLabel = input.getAttribute('aria-label');
-    const placeholder = input.placeholder;
-    const label = labelFor?.textContent?.trim() || parentLabel?.textContent?.trim() || ariaLabel || placeholder || `Input ${index + 1}`;
+    const { label, labelFromPlaceholder } = resolveFieldLabel(input, `Input ${index + 1}`);
 
     const ariaAutocomplete = input.getAttribute('aria-autocomplete');
     const isCombobox =
@@ -1175,6 +1315,7 @@ export class EasyApplyController {
     return {
       id: `input_${index}`,
       label,
+      labelFromPlaceholder,
       type: isCombobox ? 'typeahead' : 'text',
       required: input.required || input.getAttribute('aria-required') === 'true',
       element: input,
@@ -1237,11 +1378,47 @@ export class EasyApplyController {
     };
   }
 
+  private async getProfileCity(): Promise<string | null> {
+    try {
+      const response = await chrome.runtime.sendMessage({
+        action: 'profile_get',
+        visitorId: this.visitorId,
+      });
+      const city = response?.profile?.city?.trim();
+      return city && isValidTypeaheadAnswer(city) ? city : null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Get answer for a form field from backend
    */
   private async getAnswerForField(field: FormField): Promise<string | null> {
     try {
+      const genericLabel = isGenericFieldLabel(field.label);
+      const placeholderOnlyTypeahead = field.type === 'typeahead' && !!field.labelFromPlaceholder;
+
+      if (genericLabel || placeholderOnlyTypeahead) {
+        if (field.type === 'typeahead') {
+          const city = await this.getProfileCity();
+          if (city) {
+            console.log(`📍 Using profile city for typeahead "${field.label}": ${city}`);
+            return city;
+          }
+        }
+        console.log(`Skipping backend lookup for generic/placeholder field: "${field.label}"`);
+        return null;
+      }
+
+      if (field.type === 'typeahead' && isLocationFieldLabel(field.label)) {
+        const city = await this.getProfileCity();
+        if (city) {
+          console.log(`📍 Using profile city for "${field.label}": ${city}`);
+          return city;
+        }
+      }
+
       const response = await chrome.runtime.sendMessage({
         action: 'easyApply_lookupAnswer',
         visitorId: this.visitorId,
@@ -1252,19 +1429,28 @@ export class EasyApplyController {
 
       if (response?.success) {
         if (response.found) {
-          return response.answer;
-        } else if (response.suggestedAnswer && response.confidence >= 0.7) {
+          const stored = response.answer as string;
+          if (field.type === 'typeahead' && !isValidTypeaheadAnswer(stored)) {
+            return null;
+          }
+          return stored;
+        }
+        if (response.suggestedAnswer && response.confidence >= 0.7) {
+          const suggested = response.suggestedAnswer as string;
+          if (field.type === 'typeahead' && !isValidTypeaheadAnswer(suggested)) {
+            console.log(`Rejecting long AI typeahead answer for "${field.label}"`);
+            return null;
+          }
           // Auto-use high confidence AI answers
-          // Save for future use
           await chrome.runtime.sendMessage({
             action: 'easyApply_saveAnswer',
             visitorId: this.visitorId,
             questionText: field.label,
             questionType: field.type,
-            answer: response.suggestedAnswer,
+            answer: suggested,
             answerSource: 'ai',
           });
-          return response.suggestedAnswer;
+          return suggested;
         }
       }
       return null;

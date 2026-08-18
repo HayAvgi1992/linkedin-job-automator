@@ -3,10 +3,19 @@
  * Similar to Fraser extension pattern
  */
 
-console.log('Job Search Extension - Content Script Loaded');
+import { PAGE_STATE } from '../constants/apply';
+import { detectJobPageState } from './easyApply/pageState';
+
+const pageWindow = window as Window & { __ljaContentLoaded?: boolean };
+const contentAlreadyLoaded = !!pageWindow.__ljaContentLoaded;
+pageWindow.__ljaContentLoaded = true;
+
+if (!contentAlreadyLoaded) {
+  console.log('Job Search Extension - Content Script Loaded');
+}
 
 // Check if we're on a LinkedIn page
-if (window.location.hostname.includes('linkedin.com')) {
+if (!contentAlreadyLoaded && window.location.hostname.includes('linkedin.com')) {
   initializeJobSearchPanel();
 }
 
@@ -631,7 +640,7 @@ async function fetchJobDescriptions(jobIds: string[]): Promise<Record<string, st
 }
 
 // Listen for messages from popup/background
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+if (!contentAlreadyLoaded) chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   // Ping handler - used to verify content script is loaded and ready
   if (message.action === 'ping') {
     sendResponse({ pong: true });
@@ -659,124 +668,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   // Check page state: what apply button/badge is present?
   // Used by background to wait for page to fully render before applying (Bug 4 fix)
   if (message.action === 'easyApply_checkPage') {
-    // --- Check 1: "Already applied" badge ---
-    // LinkedIn shows this in many forms — broad search
-    const alreadyAppliedSelectors = [
-      '.artdeco-inline-feedback--success',
-      '[class*="applied-badge"]',
-      'span.artdeco-inline-feedback__message',
-      // LinkedIn 2026 UI: "Applied" pill/badge near top card
-      '.job-details-jobs-unified-top-card__primary-description-container [class*="applied"]',
-      '.jobs-unified-top-card [class*="applied"]',
-    ];
-
-    let alreadyApplied = false;
-    for (const sel of alreadyAppliedSelectors) {
-      if (document.querySelector(sel)) {
-        alreadyApplied = true;
-        break;
-      }
-    }
-
-    // Also search for "Applied" text anywhere in the top card / job header area
-    if (!alreadyApplied) {
-      const headerAreas = document.querySelectorAll(
-        '.job-details-jobs-unified-top-card__primary-description-container, ' +
-        '.jobs-unified-top-card, ' +
-        '.jobs-details-top-card, ' +
-        '.job-details-jobs-unified-top-card__container--two-pane, ' +
-        // Broader: any element near the job title
-        '.scaffold-layout__detail'
-      );
-      for (const area of headerAreas) {
-        const spans = area.querySelectorAll('span, div, li');
-        for (const el of spans) {
-          const text = el.textContent?.trim().toLowerCase() || '';
-          // Match "Applied" but not "applicants" or "apply".
-          // Also match "Application submitted" shown under "Application status"
-          // when a previously-applied job reappears in the list.
-          if (text === 'applied' || text === 'applied ✓' || text.startsWith('applied ') || text.includes('application submitted')) {
-            alreadyApplied = true;
-            break;
-          }
-        }
-        if (alreadyApplied) break;
-      }
-    }
-
-    if (alreadyApplied) {
-      sendResponse({ ready: true, pageState: 'already_applied' });
-      return false;
-    }
-
-    // --- Check 1b: "No longer accepting applications" ---
-    // Job is closed — there will be no Easy Apply button. Detect explicitly so
-    // we report an accurate status instead of timing out as "Page load timeout".
-    const closedSearchAreas = document.querySelectorAll(
-      '.job-details-jobs-unified-top-card__primary-description-container, ' +
-      '.jobs-unified-top-card, ' +
-      '.jobs-details-top-card, ' +
-      '.job-details-jobs-unified-top-card__container--two-pane, ' +
-      '.jobs-apply-button--top-card, ' +
-      '.scaffold-layout__detail'
-    );
-    for (const area of closedSearchAreas) {
-      if (area.textContent?.toLowerCase().includes('no longer accepting applications')) {
-        console.log('🚫 Page loaded but job is no longer accepting applications');
-        sendResponse({ ready: true, pageState: 'no_longer_accepting' });
-        return false;
-      }
-    }
-
-    // --- Check 2: Easy Apply button ---
-    const easyApplySelectors = [
-      '[aria-label="Easy Apply to this job"]',
-      '[aria-label*="Easy Apply"]',
-      'a[href*="/apply/"]',
-      'button.jobs-apply-button',
-      '.jobs-apply-button--top-card button',
-    ];
-    for (const sel of easyApplySelectors) {
-      const el = document.querySelector(sel);
-      if (el) {
-        const text = el.textContent?.toLowerCase() || '';
-        const aria = el.getAttribute('aria-label')?.toLowerCase() || '';
-        if (text.includes('easy apply') || aria.includes('easy apply') || el.getAttribute('href')?.includes('/apply/')) {
-          sendResponse({ ready: true, pageState: 'easy_apply' });
-          return false;
-        }
-      }
-    }
-
-    // --- Check 3: Regular "Apply" button (external) ---
-    const allClickables = document.querySelectorAll('button, a');
-    for (const btn of allClickables) {
-      const text = btn.textContent?.trim().toLowerCase() || '';
-      const aria = btn.getAttribute('aria-label')?.toLowerCase() || '';
-      if ((text === 'apply' || text === 'apply now' || aria === 'apply' || aria.includes('apply on company')) && !text.includes('easy')) {
-        sendResponse({ ready: true, pageState: 'external_apply' });
-        return false;
-      }
-    }
-
-    // --- Fallback: Page loaded but no recognized apply element ---
-    // If the job title is visible, the page HAS rendered — there's just no apply button
-    // (could be: already applied with a different UI, job closed, or unrecognized layout)
-    const jobTitleEl = document.querySelector(
-      '.job-details-jobs-unified-top-card__job-title, ' +
-      '.jobs-unified-top-card__job-title, ' +
-      'h1.t-24, h1.t-20, ' +
-      '.scaffold-layout__detail h1, h2.t-24'
-    );
-    if (jobTitleEl && jobTitleEl.textContent?.trim()) {
-      // Page is loaded, just no apply element found — treat as "already applied" or unknown
-      console.log('📄 Page loaded (job title found) but no apply element — treating as already_applied');
-      sendResponse({ ready: true, pageState: 'already_applied' });
-      return false;
-    }
-
-    // Page genuinely not ready yet
-    sendResponse({ ready: false, pageState: 'loading' });
+    const pageState = detectJobPageState();
+    sendResponse({ ready: pageState !== PAGE_STATE.loading, pageState });
     return false;
   }
 

@@ -3,6 +3,7 @@ import { useProfileStore } from '../store/profileStore';
 import { useAutoApplyStore } from '../store/autoApplyStore';
 import { useQuestionStore } from '../store/questionStore';
 import type { Job } from '../types';
+import { isBulkEligible } from '../constants/jobStatus';
 
 export function useAutoApply() {
   const { visitorId } = useProfileStore();
@@ -39,6 +40,8 @@ export function useAutoApply() {
       if (response?.success) {
         store.setMessage(`Applied successfully! Answered ${response.questionsAnswered || 0} questions.`);
         loadQuestions(visitorId);
+      } else if (response?.skipped) {
+        store.setMessage(response.skipReason || 'Skipped');
       } else {
         store.setMessage('Failed: ' + (response?.error || 'Unknown error'));
       }
@@ -85,10 +88,7 @@ export function useAutoApply() {
    */
   const startBulkAutoApply = async () => {
     const { jobs, jobStatuses } = useJobStore.getState();
-    const easyApplyJobs = jobs.filter(j => {
-      const s = jobStatuses[j.linkedinJobId];
-      return j.easyApply && s !== 'applied' && s !== 'rejected' && s !== 'skipped';
-    });
+    const easyApplyJobs = jobs.filter(j => isBulkEligible(jobStatuses[j.linkedinJobId], j.easyApply));
 
     if (easyApplyJobs.length === 0) {
       store.setMessage('No Easy Apply jobs to apply to');
