@@ -63,9 +63,35 @@ function resolveFieldLabel(
   return { label: fallback, labelFromPlaceholder: true };
 }
 
+const APPLY_STEP_BUTTON = /^(next|continue|continue to next step|review|review your application|submit|submit application)$/i;
+
+/**
+ * Current LinkedIn UI renders Easy Apply in a native <dialog> with hashed class
+ * names and no role attribute. Other dialogs exist, so require an apply step button.
+ */
+function isNativeApplyDialog(el: Element): boolean {
+  if (el.tagName !== 'DIALOG' || el.getBoundingClientRect().width < 50) return false;
+  return Array.from(el.querySelectorAll('button')).some(btn =>
+    APPLY_STEP_BUTTON.test(btn.textContent?.trim() || '') ||
+    APPLY_STEP_BUTTON.test(btn.getAttribute('aria-label')?.trim() || ''),
+  );
+}
+
+function findNativeApplyDialog(): HTMLElement | null {
+  return Array.from(document.querySelectorAll('dialog')).find(isNativeApplyDialog) || null;
+}
+
+function radioLabelText(radio: Element): string {
+  const input = radio as HTMLInputElement;
+  return input.labels?.[0]?.textContent?.trim() ||
+    input.nextElementSibling?.textContent?.trim() ||
+    input.value;
+}
+
 /** True when an element is the Easy Apply modal/form — not a random LinkedIn dialog or search UI. */
 function isEasyApplyContainer(el: Element | null): boolean {
   if (!el) return false;
+  if (isNativeApplyDialog(el)) return true;
 
   const hasEasyApplyMarkers = (root: ParentNode): boolean => {
     if (root.querySelector('[data-test-modal-id="easy-apply-modal"]')) return true;
@@ -105,6 +131,9 @@ function isEasyApplyContainer(el: Element | null): boolean {
 
 /** DOM root to search for apply buttons/fields — null when the modal is not actually open. */
 function getApplySearchRoot(): Element | ShadowRoot | Document | null {
+  const nativeDialog = findNativeApplyDialog();
+  if (nativeDialog) return nativeDialog;
+
   if (currentShadowRoot) {
     const host = currentShadowRoot.host as Element;
     if (isEasyApplyContainer(host) || isEasyApplyContainer(currentShadowRoot.querySelector('[role="dialog"]'))) {
@@ -189,8 +218,7 @@ function resolveApplyUrlFromButton(btn: HTMLElement): string | null {
   if (href.includes('/apply')) {
     return href.startsWith('http') ? href : `https://www.linkedin.com${href}`;
   }
-  const jobId = getJobIdFromUrl();
-  return jobId ? buildSduiApplyUrl(jobId) : null;
+  return null; // Plain button — clicking it opens the modal on this page
 }
 
 // Utility to wait for element with multiple selector fallbacks
@@ -230,16 +258,10 @@ let currentShadowRoot: ShadowRoot | null = null;
 // Find a button by text content (case-insensitive)
 // Searches both main document and Shadow DOM
 function findButtonByText(texts: string[], searchRoot?: Element | ShadowRoot | Document): HTMLElement | null {
-  const roots: (Element | ShadowRoot | Document)[] = [];
-
-  // Add provided search root
-  if (searchRoot) roots.push(searchRoot);
-
-  // Add Shadow DOM if available
-  if (currentShadowRoot) roots.push(currentShadowRoot);
-
-  // Add main document as fallback
-  roots.push(document);
+  // With a search root, look only there: "Next"/"Continue" also match page buttons.
+  const roots: (Element | ShadowRoot | Document)[] = searchRoot
+    ? [searchRoot]
+    : currentShadowRoot ? [currentShadowRoot, document] : [document];
 
   for (const root of roots) {
     const allButtons = root.querySelectorAll('button');
@@ -310,6 +332,12 @@ function findSubmitButton(): HTMLElement | null {
 // Find modal or apply form using multiple strategies
 // LinkedIn uses both traditional modals AND full-page SDUI apply flows
 function findModal(): HTMLElement | null {
+  const nativeDialog = findNativeApplyDialog();
+  if (nativeDialog) {
+    console.log('✅ Found Easy Apply <dialog>');
+    return nativeDialog;
+  }
+
   // DEBUG: Log what we can find
   console.log('🔍 findModal() - Checking DOM for modal elements...');
 
@@ -577,16 +605,6 @@ export class EasyApplyController {
       if (isApplyPage && modal) {
         console.log('📋 Already on apply page with form, proceeding to fill');
       } else if (!modal) {
-        const jobId = getJobIdFromUrl();
-
-        // LinkedIn 2025+ SDUI: Easy Apply opens a full /apply/ page, not a modal.
-        // Only do this when the job page actually looks like Easy Apply.
-        if (!isApplyPage && jobId && detectJobPageState() === PAGE_STATE.easyApply) {
-          const applyUrl = buildSduiApplyUrl(jobId);
-          console.log('📋 SDUI flow: navigating directly to apply page:', applyUrl);
-          return sduiNavigationResult(applyUrl);
-        }
-
         const blocked = applyResultFromPage();
         if (blocked) return blocked;
 
@@ -634,13 +652,13 @@ export class EasyApplyController {
                 if (node instanceof HTMLElement) {
                   console.log(`   Added: ${node.tagName} class="${(node.className || '').substring?.(0, 60)}"`);
                   // Check if modal was added
-                  if (node.matches?.('[data-test-modal], .jobs-easy-apply-modal, .artdeco-modal, [role="dialog"]') ||
-                      node.querySelector?.('[data-test-modal], .jobs-easy-apply-modal, .artdeco-modal, [role="dialog"]')) {
+                  if (node.matches?.('dialog, [data-test-modal], .jobs-easy-apply-modal, .artdeco-modal, [role="dialog"]') ||
+                      node.querySelector?.('dialog, [data-test-modal], .jobs-easy-apply-modal, .artdeco-modal, [role="dialog"]')) {
                     console.log('🔔🔔🔔 MODAL ELEMENT DETECTED IN DOM!');
                     modalDetected = true;
-                    modalElement = node.matches?.('[data-test-modal], .jobs-easy-apply-modal, .artdeco-modal, [role="dialog"]')
+                    modalElement = node.matches?.('dialog, [data-test-modal], .jobs-easy-apply-modal, .artdeco-modal, [role="dialog"]')
                       ? node
-                      : node.querySelector('[data-test-modal], .jobs-easy-apply-modal, .artdeco-modal, [role="dialog"]') as HTMLElement;
+                      : node.querySelector('dialog, [data-test-modal], .jobs-easy-apply-modal, .artdeco-modal, [role="dialog"]') as HTMLElement;
                   }
                 }
               }
@@ -726,6 +744,7 @@ export class EasyApplyController {
               modal = modalElement;
             } else {
               console.log('⚠️ MutationObserver found a dialog but it is not Easy Apply — ignoring');
+              observer.disconnect();
               modalDetected = false;
               modalElement = null;
             }
@@ -1040,7 +1059,7 @@ export class EasyApplyController {
           console.log('No next button found, checking for submit or review');
 
           // Check for review button first
-          const reviewBtn = findButtonByText(['review', 'review your application']);
+          const reviewBtn = findButtonByText(['review', 'review your application'], getApplySearchRoot() || undefined);
           if (reviewBtn) {
             console.log('🖱️ Clicking Review button');
             reviewBtn.click();
@@ -1067,7 +1086,8 @@ export class EasyApplyController {
 
         // Check for validation errors — return needsInput so the user can fix
         // the field via the MissingInputModal instead of hard-failing
-        const errors = (currentShadowRoot || document).querySelectorAll(SELECTORS.errorMessage);
+        const errors = ((getApplySearchRoot() || document) as ParentNode)
+          .querySelectorAll(`${SELECTORS.errorMessage}, [aria-invalid="true"]`);
         if (errors.length > 0) {
           const errorEl = errors[0] as HTMLElement;
           const errorText = errorEl.textContent?.trim() || 'Invalid answer';
@@ -1075,10 +1095,13 @@ export class EasyApplyController {
 
           // Walk up to find the field container and its label
           const fieldContainer = errorEl.closest('.fb-dash-form-element, .jobs-easy-apply-form-element, [data-test-form-element]');
-          const fieldLabel = fieldContainer?.querySelector('label')?.textContent?.trim() || errorText;
+          const invalidInput = errorEl.matches('input, textarea, select') ? errorEl as HTMLInputElement : null;
+          const fieldLabel = invalidInput?.labels?.[0]?.textContent?.trim() ||
+            fieldContainer?.querySelector('label')?.textContent?.trim() || errorText;
 
           // Clear the invalid field so it can be re-filled on retry
-          const input = fieldContainer?.querySelector('input, textarea, select') as HTMLInputElement | null;
+          const input = invalidInput ||
+            fieldContainer?.querySelector('input, textarea, select') as HTMLInputElement | null;
           if (input) {
             console.log(`🧹 Clearing invalid field: ${fieldLabel}`);
             input.value = '';
@@ -1164,7 +1187,7 @@ export class EasyApplyController {
         if (field) fields.push(field);
       });
 
-      container.querySelectorAll('input[type="text"], input:not([type])').forEach((input, idx) => {
+      container.querySelectorAll('input[type="text"], input[type="tel"], input[type="number"], input[type="email"], input[type="url"], input:not([type])').forEach((input, idx) => {
         const field = this.parseInputElement(input as HTMLInputElement, fields.length + idx);
         if (field && !isGenericFieldLabel(field.label)) fields.push(field);
       });
@@ -1360,10 +1383,13 @@ export class EasyApplyController {
 
     const label = legend?.textContent?.trim() || ariaLabel || `Choice ${index + 1}`;
 
-    const options = Array.from(radios).map(radio => {
-      const labelEl = radio.nextElementSibling as HTMLElement;
-      return labelEl?.textContent?.trim() || (radio as HTMLInputElement).value;
-    });
+    const options = Array.from(radios).map(radioLabelText);
+
+    // Smallest ancestor holding every radio of this group, so filling stays inside it
+    let group: HTMLElement = firstRadio.parentElement!;
+    while (group !== container && !Array.from(radios).every(r => group.contains(r))) {
+      group = group.parentElement!;
+    }
 
     const checked = container.querySelector(`input[type="radio"][name="${name}"]:checked`) as HTMLInputElement;
 
@@ -1373,8 +1399,8 @@ export class EasyApplyController {
       type: 'radio',
       required: firstRadio.required || firstRadio.getAttribute('aria-required') === 'true',
       options,
-      element: groupContainer as HTMLElement || firstRadio.closest('div') as HTMLElement,
-      currentValue: checked?.nextElementSibling?.textContent?.trim(),
+      element: group,
+      currentValue: checked ? radioLabelText(checked) : undefined,
     };
   }
 
@@ -1622,13 +1648,11 @@ export class EasyApplyController {
         const radios = element.querySelectorAll('input[type="radio"]');
         for (const radio of radios) {
           const radioInput = radio as HTMLInputElement;
-          const labelText = radioInput.nextElementSibling?.textContent?.trim() ||
-                           radioInput.value;
+          const labelText = radioLabelText(radioInput);
           if (labelText.toLowerCase() === value.toLowerCase() ||
               labelText.includes(value) ||
               value.includes(labelText)) {
-            radioInput.checked = true;
-            radioInput.dispatchEvent(new Event('change', { bubbles: true }));
+            radioInput.click(); // React ignores a direct `checked` assignment
             break;
           }
         }
