@@ -445,13 +445,16 @@ function parseJobSearchResults(data: any): { jobs: any[]; appliedJobIds: string[
       }
     }
 
-    // Find job posting cards (not the base job postings)
-    for (const element of included) {
-      if (
-        element.entityUrn &&
-        element.entityUrn.includes('fsd_jobPostingCard') &&
-        element.entityUrn.includes('JOBS_SEARCH')
-      ) {
+    // Follow the result list's card references (in ranking order). `included`
+    // also holds other card variants, and the URN suffix LinkedIn uses for
+    // search cards changes (JOBS_SEARCH → SEMANTIC_SEARCH), so don't match on it.
+    const entitiesByUrn = new Map<string, any>(included.map((el: any) => [el.entityUrn, el]));
+    const resultCards = (data.data?.elements || []).map((result: any) =>
+      entitiesByUrn.get(result.jobCardUnion?.['*jobPostingCard'])
+    );
+
+    for (const element of resultCards) {
+      if (element) {
         // Extract job ID from the job posting reference
         const jobPostingUrn = element.jobPostingUrn || element['*jobPosting'];
         if (!jobPostingUrn) continue;
