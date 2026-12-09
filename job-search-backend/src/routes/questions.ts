@@ -162,13 +162,20 @@ router.post('/questions/lookup', async (req: Request, res: Response) => {
     const qHash = hashQuestion(questionText);
     const hasOptions = options && options.length > 0;
 
-    // ---- Step 1: Always check stored answers first (user-provided are most reliable) ----
+    // Profile fields (non-select only: the keyword matcher is too greedy for options)
+    const commonFieldAnswer = hasOptions ? null : getCommonFieldAnswer(normalizedQuestion, profile, options);
+
+    // ---- Step 1: Check stored answers first (user-provided are most reliable) ----
     const existing = await QuestionAnswer.findOne({
       visitorId,
       questionHash: qHash,
     });
 
-    if (existing) {
+    // An AI-guessed answer must never shadow a value the user saved in their profile
+    // (e.g. a generic LinkedIn URL saved before the profile field was filled in).
+    const staleAiAnswer = existing?.answerSource === 'ai' && !!commonFieldAnswer;
+
+    if (existing && !staleAiAnswer) {
       existing.questionType = normalizeQuestionType(existing.questionType);
 
       // For select fields, validate stored answer matches an option
@@ -199,18 +206,15 @@ router.post('/questions/lookup', async (req: Request, res: Response) => {
     // ---- Step 2: For non-select fields, try profile field matching ----
     // For select/radio with options, skip — the greedy keyword matcher returns
     // garbage like phone numbers for Yes/No questions. Let the AI handle these.
-    if (!hasOptions) {
-      const commonFieldAnswer = getCommonFieldAnswer(normalizedQuestion, profile, options);
-      if (commonFieldAnswer) {
-        console.log(`📋 Found common field answer for: "${questionText.substring(0, 50)}..."`);
-        return res.json({
-          success: true,
-          found: true,
-          answer: commonFieldAnswer.answer,
-          source: 'profile',
-          confidence: commonFieldAnswer.confidence,
-        });
-      }
+    if (commonFieldAnswer) {
+      console.log(`📋 Found common field answer for: "${questionText.substring(0, 50)}..."`);
+      return res.json({
+        success: true,
+        found: true,
+        answer: commonFieldAnswer.answer,
+        source: 'profile',
+        confidence: commonFieldAnswer.confidence,
+      });
     }
 
     // ---- Step 3: AI generation (always gets options for select fields) ----

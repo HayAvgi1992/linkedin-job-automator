@@ -7,6 +7,7 @@ const DEFAULT_PROFILE: ProfileSettings = {
   country: 'United States',
   phoneNumber: '',
   email: '',
+  linkedInUrl: '',
   workAuthorization: 'Yes',
   startDate: 'Immediately',
 };
@@ -94,6 +95,7 @@ export const useProfileStore = create<ProfileState>((set, get) => ({
           country: response.profile.country || 'United States',
           phoneNumber: response.profile.phoneNumber || '',
           email: response.profile.email || '',
+          linkedInUrl: response.profile.linkedInUrl || '',
           workAuthorization: response.profile.workAuthorization || 'Yes',
           startDate: response.profile.startDate || 'Immediately',
         };

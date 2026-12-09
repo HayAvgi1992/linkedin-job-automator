@@ -38,6 +38,7 @@ export interface ProfileSettings {
   country: string;
   phoneNumber: string;
   email: string;
+  linkedInUrl: string;
   workAuthorization: string;
   startDate: string;
 }

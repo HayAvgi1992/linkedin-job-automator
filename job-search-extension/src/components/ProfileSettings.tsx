@@ -95,6 +95,17 @@ export function ProfileSettings() {
             />
           </div>
 
+          <div>
+            <label className="block text-[10px] font-medium text-secondary mb-1">LinkedIn Profile URL</label>
+            <input
+              type="url"
+              value={profileSettings.linkedInUrl}
+              onChange={(e) => setProfileSettings({ linkedInUrl: e.target.value.trim() })}
+              placeholder="https://www.linkedin.com/in/your-name/"
+              className="input"
+            />
+          </div>
+
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="block text-[10px] font-medium text-secondary mb-1">
